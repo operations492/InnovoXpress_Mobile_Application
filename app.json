@@ -2,11 +2,12 @@
   "expo": {
     "name": "Innovo Xpress Driver",
     "slug": "innovo-driver-app",
+    "owner": "innovooperations",
     "extra": {
+      "router": {},
       "eas": {
-        "projectId": "2fdd3219-bb47-46b6-ad7a-90064f1ffd69"
-      },
-      "router": {}
+        "projectId": "61d74cca-c751-4c8c-b6fb-c4308cc26824"
+      }
     }
   }
 }

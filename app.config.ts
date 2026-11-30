@@ -65,7 +65,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
    * The team rather than a person: push credentials outliving one employee's
    * account is the whole point of an organisation.
    */
-  owner: 'mabdullahkhan47s-team',
+  owner: 'innovooperations',
   scheme: 'innovodriver',
   version: '1.0.0',
   orientation: 'portrait',
