@@ -3,6 +3,12 @@
     "name": "Innovo Xpress Driver",
     "slug": "innovo-driver-app",
     "owner": "innovooperations",
+    "android": {
+      "package": "com.innovoxpress.driver"
+    },
+    "ios": {
+      "bundleIdentifier": "com.innovoxpress.driver"
+    },
     "extra": {
       "router": {},
       "eas": {
