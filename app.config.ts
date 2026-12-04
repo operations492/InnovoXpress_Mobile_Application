@@ -97,7 +97,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     package: 'com.innovoxpress.driver',
     ...(hasGoogleServices ? { googleServicesFile: googleServices } : {}),
     adaptiveIcon: {
-      backgroundColor: '#4B3FCF',
+      // White, not brand purple: the emblem is navy and would vanish on purple.
+      backgroundColor: '#FFFFFF',
       foregroundImage: './assets/android-icon-foreground.png',
       backgroundImage: './assets/android-icon-background.png',
       monochromeImage: './assets/android-icon-monochrome.png',
@@ -172,8 +173,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     [
       'expo-splash-screen',
       {
+        // The full wordmark (385x72), so it is drawn wider than a square mark.
         image: './assets/splash-icon.png',
-        imageWidth: 180,
+        imageWidth: 260,
         resizeMode: 'contain',
         backgroundColor: '#EFEFF5',
       },

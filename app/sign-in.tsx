@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -16,6 +17,9 @@ import { Body, Display, Small, Tiny } from '@/components/Text';
 import { useAuth } from '@/state/AuthProvider';
 import { env } from '@/lib/env';
 import { color, font, radius, shadow } from '@/theme/tokens';
+
+/** The company wordmark, 385x72. */
+const LOGO = require('../assets/logo.png');
 
 /**
  * Sign-in goes straight to Supabase — the API has no login endpoint, on purpose:
@@ -70,12 +74,17 @@ export default function SignInScreen() {
         ]}
         keyboardShouldPersistTaps="handled"
       >
-        <View style={styles.mark}>
-          <Icon name="truck" size={30} color={color.onPrimary} />
-        </View>
+        <Image
+          source={LOGO}
+          style={styles.logo}
+          resizeMode="contain"
+          accessibilityRole="image"
+          accessibilityLabel="Innovo Xpress"
+        />
 
-        <Display style={styles.heading}>Innovo Xpress</Display>
-        <Small style={styles.sub}>Driver app — sign in to see your run.</Small>
+        {/* The logo already says the company name, so the heading says what this screen is. */}
+        <Display style={styles.heading}>Driver sign in</Display>
+        <Small style={styles.sub}>Sign in to see your run.</Small>
 
         <View style={styles.form}>
           <Field label="Email">
@@ -164,16 +173,8 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
   content: { paddingHorizontal: 22, gap: 4, flexGrow: 1 },
 
-  mark: {
-    width: 62,
-    height: 62,
-    borderRadius: 20,
-    backgroundColor: color.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 20,
-    ...shadow.glow,
-  },
+  // 200pt wide keeps the wordmark's 385:72 ratio at ~37pt tall.
+  logo: { width: 200, height: 37, marginBottom: 24 },
   heading: { fontSize: 26, letterSpacing: -0.6 },
   sub: { marginTop: 6, fontSize: 14 },
 

@@ -23,15 +23,16 @@
         "resourceClass": "m-medium"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "http://192.168.1.20:4000",
-        "EXPO_PUBLIC_SUPABASE_URL": "https://nrphdvaeujwspfohaesu.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_WCJ8Ap1EtQPP4-Xih-cn3A_nvNIGR8H",
+        "EXPO_PUBLIC_API_URL": "https://innovoxpress-management-system-backend.onrender.com",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://vrvqdxxdefngczczwgpg.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_4JIjhnWOeui6E0cy6ExeRw_XE-xMLl4",
         "EXPO_PUBLIC_LOCATION_INTERVAL_MS": "15000",
         "EXPO_PUBLIC_LOCATION_DISTANCE_M": "25"
       }
     },
     "production": {
       "distribution": "store",
+      "autoIncrement": true,
       "android": {
         "buildType": "app-bundle"
       },
@@ -39,9 +40,9 @@
         "resourceClass": "m-medium"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.innovoxpress.com",
-        "EXPO_PUBLIC_SUPABASE_URL": "https://nrphdvaeujwspfohaesu.supabase.co",
-        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_WCJ8Ap1EtQPP4-Xih-cn3A_nvNIGR8H",
+        "EXPO_PUBLIC_API_URL": "https://innovoxpress-management-system-backend.onrender.com",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://vrvqdxxdefngczczwgpg.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_4JIjhnWOeui6E0cy6ExeRw_XE-xMLl4",
         "EXPO_PUBLIC_LOCATION_INTERVAL_MS": "15000",
         "EXPO_PUBLIC_LOCATION_DISTANCE_M": "25",
         "APNS_ENV": "production"

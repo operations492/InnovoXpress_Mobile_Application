@@ -29,6 +29,7 @@ import { ApiError, SessionExpiredError } from '@/api/client';
 import { DemoBanner } from '@/components/DemoBanner';
 import { DialogHost } from '@/components/Dialog';
 import { LocationGate } from '@/components/LocationGate';
+import { LoadingState } from '@/components/States';
 import { PushNotifications } from '@/features/notifications/PushNotifications';
 import { startProofSync } from '@/features/pod/sync';
 import { env } from '@/lib/env';
@@ -41,6 +42,9 @@ import { color } from '@/theme/tokens';
 import '@/features/location/tracking';
 
 void SplashScreen.preventAutoHideAsync();
+
+/** Longest the native splash may stay up while the stored session is read. */
+const SPLASH_MAX_MS = 4000;
 
 /**
  * A driver is on a phone in a van. Retrying a failed read is almost always the
@@ -98,9 +102,21 @@ export default function RootLayout() {
   // A missing font must not mean a blank app; RN falls back to the system face.
   const ready = fontsLoaded || Boolean(fontError);
 
+  /*
+   * The splash is normally lowered by `AuthGate`, once the stored session has
+   * been read — that is the first moment there is a real screen to show. Hiding
+   * it earlier (on fonts alone) left a bare canvas on screen while Supabase
+   * refreshed an expired token over the network, which on a weak signal looked
+   * like the app had not opened at all.
+   *
+   * This is the ceiling on that wait. Past it the splash goes regardless and
+   * `AuthGate` shows a visible "Starting up…" instead, so a slow refresh is
+   * never mistaken for a hang.
+   */
   useEffect(() => {
-    if (ready) void SplashScreen.hideAsync();
-  }, [ready]);
+    const failsafe = setTimeout(() => void SplashScreen.hideAsync(), SPLASH_MAX_MS);
+    return () => clearTimeout(failsafe);
+  }, []);
 
   // Stops every poll in the app while it is backgrounded — see the note in
   // `queryFocus`. Mounted once, at the root, because focus is global.
@@ -181,7 +197,20 @@ function AuthGate() {
     else if (session && onSignIn) router.replace('/');
   }, [session, initialising, segments, router]);
 
-  if (initialising) return <View style={styles.splash} />;
+  // Lower the splash the moment there is a real screen behind it.
+  useEffect(() => {
+    if (!initialising) void SplashScreen.hideAsync();
+  }, [initialising]);
+
+  // Only visible if the session read outlasts SPLASH_MAX_MS; same canvas colour
+  // as the splash, so the hand-over does not flash.
+  if (initialising) {
+    return (
+      <View style={styles.splash}>
+        <LoadingState label="Starting up…" />
+      </View>
+    );
+  }
 
   return <Shell />;
 }

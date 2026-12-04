@@ -1,7 +1,10 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   FlatList,
+  Image,
+  Keyboard,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -65,6 +68,9 @@ const LANES: { id: Lane; label: string }[] = [
  * phone that genuinely cannot reach dispatch rather than one mid-handshake.
  */
 const OFF_SHIFT_GRACE_MS = 20_000;
+
+/** The company wordmark, 385x72. */
+const LOGO = require('../../assets/logo.png');
 
 export default function TasksScreen() {
   const router = useRouter();
@@ -267,6 +273,32 @@ export default function TasksScreen() {
     setVisible(PAGE);
   }, []);
 
+  /*
+   * Search is collapsed behind a button so the bar can carry the logo.
+   *
+   * It stays open while a query is applied, even if the driver taps away: a
+   * list that is silently narrowed by a search they can no longer see reads as
+   * jobs having gone missing. Closing is explicit — the back arrow, or the
+   * Android back button — and always clears the query with it.
+   */
+  const [searchOpen, setSearchOpen] = useState(false);
+  const showSearch = searchOpen || query.length > 0;
+
+  const closeSearch = useCallback(() => {
+    changeQuery('');
+    setSearchOpen(false);
+    Keyboard.dismiss();
+  }, [changeQuery]);
+
+  useEffect(() => {
+    if (!showSearch) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      closeSearch();
+      return true;
+    });
+    return () => sub.remove();
+  }, [showSearch, closeSearch]);
+
   /** Chosen from the sheet, which carries its own "All jobs" row to turn it off. */
   const changeDue = useCallback((next: DueFilter) => {
     setDue(next);
@@ -307,12 +339,46 @@ export default function TasksScreen() {
   const header = (
     <View style={[styles.bar, { paddingTop: insets.top + 6 }]}>
       <View style={styles.slot}>
-        <SearchField
-          value={query}
-          onChange={changeQuery}
-          placeholder="Search orders, names, addresses"
-          accessibilityLabel="Search by order number, name, address or item"
-        />
+        {showSearch ? (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close search"
+              onPress={closeSearch}
+              hitSlop={6}
+              style={({ pressed }) => [styles.iconButton, pressed ? styles.pressed : null]}
+            >
+              <Icon name="arrow-left" size={18} color={color.muted} />
+            </Pressable>
+            <SearchField
+              value={query}
+              onChange={changeQuery}
+              placeholder="Search orders, names, addresses"
+              accessibilityLabel="Search by order number, name, address or item"
+              autoFocus={searchOpen}
+            />
+          </>
+        ) : (
+          <>
+            <Image
+              source={LOGO}
+              style={styles.logo}
+              resizeMode="contain"
+              accessibilityRole="image"
+              accessibilityLabel="Innovo Xpress"
+            />
+            <View style={styles.spacer} />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Search"
+              onPress={() => setSearchOpen(true)}
+              hitSlop={6}
+              style={({ pressed }) => [styles.iconButton, pressed ? styles.pressed : null]}
+            >
+              <Icon name="search" size={17} color={color.muted} />
+            </Pressable>
+          </>
+        )}
         <FilterButton due={due} onPress={() => setFilterOpen(true)} />
       </View>
     </View>
@@ -769,6 +835,21 @@ const styles = StyleSheet.create({
   // `gap` separates the search field from the filter button; the height is
   // fixed so the bar cannot resize with its contents.
   slot: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, height: 40 },
+  // 26pt tall keeps the wordmark's 385:72 ratio at ~139pt wide.
+  logo: { height: 26, width: 139 },
+  spacer: { flex: 1 },
+  // Same footprint as FilterButton, so the two read as a pair.
+  iconButton: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: color.surfaceSoft,
+    borderWidth: 1,
+    borderColor: color.line,
+  },
+  pressed: { opacity: 0.7 },
 
   /*
    * `flexShrink: 0` is load-bearing, not tidying.

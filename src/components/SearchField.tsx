@@ -7,10 +7,9 @@ import { Icon } from './Icon';
 /**
  * The run's search box, sized to live in the top bar.
  *
- * A plain always-visible field rather than an icon that expands into one. The
- * expanding pattern saves width that this bar does not need — its left half was
- * empty — and costs a tap before the driver can type, on a screen they are
- * holding in one hand beside a customer.
+ * The bar now carries the company logo, so the field is no longer always on
+ * screen: a search button opens it, and `autoFocus` puts the caret in it at
+ * once so that extra tap is the only cost — the keyboard is already up.
  *
  * Height is FIXED rather than derived from the font, so the bar cannot change
  * height when the field gains or loses its clear button. A bar that resizes
@@ -22,11 +21,14 @@ export function SearchField({
   onChange,
   placeholder = 'Search',
   accessibilityLabel,
+  autoFocus = false,
 }: {
   value: string;
   onChange: (next: string) => void;
   placeholder?: string;
   accessibilityLabel?: string;
+  /** True when the field appears because the driver asked to search. */
+  autoFocus?: boolean;
 }) {
   const input = useRef<TextInput>(null);
 
@@ -60,9 +62,9 @@ export function SearchField({
          * on iOS AND rendering ours would show two.
          */
         clearButtonMode={Platform.OS === 'ios' ? 'while-editing' : 'never'}
-        // Never — the list behind this field IS the result, so there is nothing
-        // to submit and no reason to steal focus on mount.
-        autoFocus={false}
+        // Only when opened from the search button — that tap IS the request
+        // to type, so making the driver tap the field again would be a second ask.
+        autoFocus={autoFocus}
       />
 
       {/*
