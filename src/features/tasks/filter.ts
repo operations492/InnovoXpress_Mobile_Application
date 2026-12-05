@@ -1,4 +1,5 @@
 import type { DriverTask } from '@/api/types';
+import { dayKey, todayKey } from '@/lib/format';
 
 /**
  * Finding one job in the run — the search box and the deadline chips.
@@ -97,12 +98,6 @@ export function matchesTokens(task: DriverTask, tokens: string[]): boolean {
   return tokens.every((token) => hay.includes(token));
 }
 
-/** Local midnight tonight — the boundary "due today" is measured against. */
-function endOfToday(now: number): number {
-  const end = new Date(now);
-  end.setHours(23, 59, 59, 999);
-  return end.getTime();
-}
 
 /**
  * Deadline filtering.
@@ -128,7 +123,9 @@ export function matchesDue(task: DriverTask, due: DueFilter, now: number): boole
   if (task.status === 'DELIVERED') return false;
 
   if (due === 'overdue') return deadline < now;
-  return deadline <= endOfToday(now);
+  // "Today" is the business's day (Toronto), not the phone's — compared as
+  // calendar days in that zone, so anything due on or before today matches.
+  return dayKey(task.deliverBefore) <= todayKey(now);
 }
 
 /** True when anything is narrowing the list — drives the "clear" affordance. */

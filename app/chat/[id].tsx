@@ -29,7 +29,7 @@ import {
 } from '@/features/chat/queries';
 import type { DeliveryState } from '@/features/chat/types';
 import { useMe } from '@/features/tasks/queries';
-import { formatBytes } from '@/lib/format';
+import { dayKey, formatBytes, formatShortDayLabel } from '@/lib/format';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -497,26 +497,13 @@ function EmptyThread() {
   );
 }
 
+/** Same calendar day in the display zone (Toronto), not the phone's. */
 function sameDay(a: string, b: string): boolean {
-  const x = new Date(a);
-  const y = new Date(b);
-  return (
-    x.getFullYear() === y.getFullYear() &&
-    x.getMonth() === y.getMonth() &&
-    x.getDate() === y.getDate()
-  );
+  return dayKey(a) === dayKey(b);
 }
 
 /** "Today" and "Yesterday" carry more than a date does on a shift this long. */
-function dayLabel(iso: string): string {
-  const now = new Date();
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-
-  if (sameDay(iso, now.toISOString())) return 'Today';
-  if (sameDay(iso, yesterday.toISOString())) return 'Yesterday';
-  return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-}
+const dayLabel = formatShortDayLabel;
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },

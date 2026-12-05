@@ -1,9 +1,9 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -41,6 +41,21 @@ export default function SignInScreen() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const passwordRef = useRef<TextInput>(null);
+  const scrollRef = useRef<ScrollView>(null);
+
+  /*
+   * Bring the button up with the keyboard.
+   *
+   * Padding alone makes room but leaves the scroll where it was, so the button
+   * can still sit just under the keyboard's top edge. Scrolling to the end puts
+   * it in view, so typing the password and tapping Sign in is one motion.
+   */
+  useEffect(() => {
+    const sub = Keyboard.addListener('keyboardDidShow', () => {
+      scrollRef.current?.scrollToEnd({ animated: true });
+    });
+    return () => sub.remove();
+  }, []);
 
   const submit = useCallback(async () => {
     if (busy) return;
@@ -63,11 +78,15 @@ export default function SignInScreen() {
   }, [busy, email, password, signIn]);
 
   return (
-    <KeyboardAvoidingView
-      style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    /*
+     * `padding` on Android too. The app draws edge to edge, so Android no longer
+     * shrinks the window for the keyboard by itself; with no behaviour here the
+     * keyboard simply covered the Sign in button and the driver had to dismiss
+     * it before they could tap.
+     */
+    <KeyboardAvoidingView style={styles.screen} behavior="padding">
       <ScrollView
+        ref={scrollRef}
         contentContainerStyle={[
           styles.content,
           { paddingTop: insets.top + 48, paddingBottom: insets.bottom + 28 },

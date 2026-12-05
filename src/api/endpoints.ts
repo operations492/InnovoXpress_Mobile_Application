@@ -38,7 +38,12 @@ import type {
 
 /** Who am I — and, for a driver, the roster row behind the login. */
 export const getMe = (): Promise<Me> =>
-  env.demo ? demoApi.getMe() : api.get<{ user: Me }>('/api/auth/me').then((r) => r.user);
+  env.demo
+    ? demoApi.getMe()
+    : // The zone sits BESIDE `user` in the response, not inside it, so carry it over.
+      api
+        .get<{ user: Me; timeZone?: string | null }>('/api/auth/me')
+        .then((r) => ({ ...r.user, timeZone: r.timeZone ?? r.user.timeZone ?? null }));
 
 /**
  * The run in front of me — everything not yet delivered.

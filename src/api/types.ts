@@ -62,6 +62,14 @@ export interface Me {
   role: UserRole;
   active: boolean;
   /**
+   * The IANA zone times are shown in, e.g. "America/Toronto" — the server's
+   * BUSINESS_TIME_ZONE. Every time the API sends is UTC; this only says how to
+   * DISPLAY them. The server sends it beside `user` (`{ user, timeZone }`);
+   * `getMe` copies it in here. Optional: an older server omits it and the app
+   * falls back to America/Toronto.
+   */
+  timeZone?: string | null;
+  /**
    * A link to the profile photo, already signed and good for about an hour,
    * or null when there is none — which is the normal case.
    *

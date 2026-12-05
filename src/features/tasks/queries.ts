@@ -8,6 +8,7 @@ import {
 import * as endpoints from '@/api/endpoints';
 import type { ManualStatus, PodLeg, TaskDetail } from '@/api/types';
 import type { UploadFile } from '@/features/pod/capture';
+import { setDisplayTimeZone } from '@/lib/format';
 
 /**
  * Query keys, in one place so an invalidation can never miss a screen.
@@ -42,7 +43,12 @@ export const keys = {
 export function useMe(enabled = true) {
   return useQuery({
     queryKey: keys.me,
-    queryFn: endpoints.getMe,
+    queryFn: async () => {
+      const me = await endpoints.getMe();
+      // Every screen formats times through lib/format, which reads this zone.
+      setDisplayTimeZone(me.timeZone);
+      return me;
+    },
     enabled,
     staleTime: 60_000,
   });

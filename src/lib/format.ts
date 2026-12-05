@@ -7,33 +7,102 @@ export function toNumber(value: Decimalish | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-const TIME = new Intl.DateTimeFormat('en-US', {
-  hour: 'numeric',
-  minute: '2-digit',
-  hour12: true,
-});
-const DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: '2-digit' });
+/**
+ * The zone every time in the app is SHOWN in.
+ *
+ * The API sends every instant as UTC (`…Z`). Showing them in the phone's own
+ * zone was wrong for this business: the work happens in Canada, and a phone set
+ * to another zone (a driver's own, or a test handset abroad) showed every pickup
+ * window hours off. So times are rendered in the business's zone, whatever the
+ * phone says.
+ *
+ * `America/Toronto` is the default because that is where the work is. The server
+ * may name a zone in `/api/auth/me`; `setDisplayTimeZone` adopts it, so a
+ * company operating elsewhere needs a server setting rather than a new build.
+ */
+const DEFAULT_TIME_ZONE = 'America/Toronto';
+
+function buildFormatters(timeZone: string) {
+  return {
+    /** 12-hour, because that is what the task mockups specify. */
+    time: new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone,
+    }),
+    day: new Intl.DateTimeFormat('en-US', { month: 'short', day: '2-digit', timeZone }),
+    /**
+     * A bare clock time — `3:13 AM` — for the job's progress steps, History and
+     * chat. 12-hour with AM/PM, the same as `time` above and the same as the
+     * dispatcher console: this used to be a 24-hour clock, and the app then
+     * showed `03:13` on one line and `9:38 PM` on the next, which read as two
+     * different conventions rather than one.
+     */
+    clock: new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone,
+    }),
+    /*
+     * The three parts of the calendar day in the display zone, one formatter
+     * each. A single-field format is plain digits on every engine, where a
+     * combined date's separators and order vary by locale data — and
+     * `formatToParts` support varies between JS engines.
+     */
+    year: new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone }),
+    month: new Intl.DateTimeFormat('en-US', { month: '2-digit', timeZone }),
+    date: new Intl.DateTimeFormat('en-US', { day: '2-digit', timeZone }),
+    dayName: new Intl.DateTimeFormat('en-GB', { weekday: 'long', timeZone }),
+    dayDate: new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', timeZone }),
+    dayDateYear: new Intl.DateTimeFormat('en-GB', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+      timeZone,
+    }),
+    weekdayShort: new Intl.DateTimeFormat('en-GB', { weekday: 'short', timeZone }),
+    dateShort: new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone }),
+  };
+}
+
+let displayTimeZone = DEFAULT_TIME_ZONE;
+let F = buildFormatters(displayTimeZone);
 
 /**
- * 24-hour clock, used by chat.
- *
- * Separate from TIME above, which is 12-hour because that is what the task
- * mockups specify. Messages read better on a 24-hour clock: a shift crosses noon
- * and midnight, and '12:05' beside '12:05' with only AM/PM between them is the
- * one ambiguity worth designing out of a conversation about when something
- * happened.
+ * Adopt the zone the server names. Ignores anything empty or not a real IANA
+ * zone, so a bad value from the server can never break every date on screen.
  */
-const CLOCK = new Intl.DateTimeFormat('en-GB', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
+export function setDisplayTimeZone(next: string | null | undefined): void {
+  if (!next || next === displayTimeZone) return;
+  try {
+    F = buildFormatters(next);
+    displayTimeZone = next;
+  } catch {
+    // RangeError: not a zone this device knows. Keep showing the current one.
+  }
+}
 
-/** `14:32` — the clock time of a message. */
+/** `2026-12-05` for an instant, as the calendar day it falls on in the display zone. */
+function keyOf(ms: number): string {
+  const d = new Date(ms);
+  const digits = (f: Intl.DateTimeFormat, width: number) =>
+    f.format(d).replace(/\D/g, '').padStart(width, '0');
+  return `${digits(F.year, 4)}-${digits(F.month, 2)}-${digits(F.date, 2)}`;
+}
+
+/** The calendar day before a `YYYY-MM-DD` key — date arithmetic, so DST cannot skew it. */
+function previousKey(key: string): string {
+  const [y = 0, m = 1, d = 1] = key.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+}
+
+/** `2:32 PM` — the clock time of a message or a step. */
 export function formatClock(iso: string | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '' : CLOCK.format(d);
+  return Number.isNaN(d.getTime()) ? '' : F.clock.format(d);
 }
 
 /** "10:11 PM Jul 07", the format the mockups use throughout. */
@@ -41,7 +110,7 @@ export function formatStamp(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return `${TIME.format(d)} ${DAY.format(d)}`;
+  return `${F.time.format(d)} ${F.day.format(d)}`;
 }
 
 /** "10:11 PM Jul 07 → 11:30 PM Jul 07", collapsing to one side when the other is absent. */
@@ -55,7 +124,7 @@ export function formatWindow(from: string | null, to: string | null): string {
 export function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : TIME.format(d);
+  return Number.isNaN(d.getTime()) ? '—' : F.time.format(d);
 }
 
 /** "in 25 min" / "12 min late" — a courier cares about the gap, not the clock. */
@@ -123,26 +192,23 @@ export function formatBytes(bytes: number | null | undefined): string {
  * "9,412 min" for any of them.
  */
 /**
- * The calendar day something happened on, in the device's own timezone.
+ * The calendar day something happened on, in the display zone (`2026-12-05`).
  *
- * Used as a grouping key, so it must be LOCAL rather than the ISO date: a
- * delivery at 01:00 in Karachi is `…T20:00Z` the previous day, and grouping on
- * the UTC date would file a driver's early-morning work under yesterday.
+ * Used as a grouping key, so it must be the DISPLAY zone's day rather than the
+ * UTC date: a delivery at 21:00 in Toronto is `…T02:00Z` the next day, and
+ * grouping on the UTC date would file a driver's evening work under tomorrow.
+ * Keys compare correctly as plain strings, earlier < later.
  */
 export function dayKey(iso: string | null | undefined): string {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? '' : keyOf(ms);
 }
 
-const DAY_NAME = new Intl.DateTimeFormat('en-GB', { weekday: 'long' });
-const DAY_DATE = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long' });
-const DAY_DATE_YEAR = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'long',
-  year: 'numeric',
-});
+/** Today's calendar day in the display zone, as a `dayKey`. */
+export function todayKey(now: number = Date.now()): string {
+  return keyOf(now);
+}
 
 /** "Today" · "Yesterday" · "Tuesday" · "3 September" · "3 September 2025". */
 export function formatDayLabel(iso: string | null | undefined): string {
@@ -150,22 +216,33 @@ export function formatDayLabel(iso: string | null | undefined): string {
   const then = new Date(iso);
   if (Number.isNaN(then.getTime())) return '';
 
-  const now = new Date();
+  const now = Date.now();
   const key = dayKey(iso);
-  if (key === dayKey(now.toISOString())) return 'Today';
-
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (key === dayKey(yesterday.toISOString())) return 'Yesterday';
+  const today = keyOf(now);
+  if (key === today) return 'Today';
+  if (key === previousKey(today)) return 'Yesterday';
 
   // Named days only while the name is unambiguous. Past a week, "Tuesday" makes
   // the reader work out which Tuesday, so the date is kinder.
-  const days = Math.floor((now.getTime() - then.getTime()) / 86_400_000);
-  if (days < 7) return DAY_NAME.format(then);
+  const days = Math.floor((now - then.getTime()) / 86_400_000);
+  if (days < 7) return F.dayName.format(then);
 
-  return then.getFullYear() === now.getFullYear()
-    ? DAY_DATE.format(then)
-    : DAY_DATE_YEAR.format(then);
+  return key.slice(0, 4) === today.slice(0, 4)
+    ? F.dayDate.format(then)
+    : F.dayDateYear.format(then);
+}
+
+/** "Today" · "Yesterday" · "5 Dec" — the short divider label chat uses. */
+export function formatShortDayLabel(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const then = new Date(iso);
+  if (Number.isNaN(then.getTime())) return '';
+
+  const key = dayKey(iso);
+  const today = keyOf(Date.now());
+  if (key === today) return 'Today';
+  if (key === previousKey(today)) return 'Yesterday';
+  return F.dateShort.format(then);
 }
 
 /**
@@ -194,36 +271,24 @@ export function formatEventStamp(iso: string | null | undefined): string {
   const ms = then.getTime();
   if (Number.isNaN(ms)) return '';
 
-  const now = new Date();
-  const sameDay =
-    then.getFullYear() === now.getFullYear() &&
-    then.getMonth() === now.getMonth() &&
-    then.getDate() === now.getDate();
+  const key = keyOf(ms);
+  const today = keyOf(Date.now());
+  const sameDay = key === today;
 
   /*
    * Today is always a clock time — never '12m ago'.
    *
    * A relative figure has to be read and then converted before it means
-   * anything, and it goes stale the moment the row stops re-rendering. '14:32'
+   * anything, and it goes stale the moment the row stops re-rendering. '2:32 PM'
    * answers the question a driver is actually asking — was that before or after
    * I left the depot — and is still true an hour later.
    */
-  if (sameDay) return CLOCK.format(then);
+  if (sameDay) return F.clock.format(then);
 
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (
-    then.getFullYear() === yesterday.getFullYear() &&
-    then.getMonth() === yesterday.getMonth() &&
-    then.getDate() === yesterday.getDate()
-  ) {
-    return 'Yesterday';
-  }
+  if (key === previousKey(today)) return 'Yesterday';
 
   // Inside a week a weekday is easier to place than a date.
-  if (Date.now() - ms < 7 * 24 * 60 * 60_000) {
-    return then.toLocaleDateString(undefined, { weekday: 'short' });
-  }
+  if (Date.now() - ms < 7 * 24 * 60 * 60_000) return F.weekdayShort.format(then);
 
-  return then.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return F.dateShort.format(then);
 }
