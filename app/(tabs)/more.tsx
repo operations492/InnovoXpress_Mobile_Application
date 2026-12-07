@@ -28,6 +28,7 @@ import { pickProfilePhoto, takeProfilePhoto } from '@/features/profile/photo';
 import { useMe, useRemoveAvatar, useSetAvatar } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
 import { formatStamp } from '@/lib/format';
+import { callNumber, sendEmail } from '@/lib/navigate';
 import { useAuth } from '@/state/AuthProvider';
 import { useShift } from '@/state/ShiftProvider';
 import { color, font } from '@/theme/tokens';
@@ -313,6 +314,32 @@ export default function MoreScreen() {
           last
         />
       </Card>
+
+      {env.dispatchPhone || env.dispatchEmail ? (
+        <>
+          <SectionLabel style={styles.sectionLabel}>Contact dispatch</SectionLabel>
+          <Card style={styles.card}>
+            {env.dispatchPhone ? (
+              <DetailRow
+                icon="phone"
+                label="Call"
+                value={env.dispatchPhone}
+                onPress={() => callNumber(env.dispatchPhone, 'dispatch')}
+                last={!env.dispatchEmail}
+              />
+            ) : null}
+            {env.dispatchEmail ? (
+              <DetailRow
+                icon="mail"
+                label="Email"
+                value={env.dispatchEmail}
+                onPress={() => sendEmail(env.dispatchEmail, 'Innovo Xpress driver')}
+                last
+              />
+            ) : null}
+          </Card>
+        </>
+      ) : null}
 
       <SectionLabel style={styles.sectionLabel}>Account</SectionLabel>
       <Card style={styles.card}>

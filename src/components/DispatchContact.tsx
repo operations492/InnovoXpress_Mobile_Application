@@ -133,5 +133,4 @@ const styles = StyleSheet.create({
 
   pressed: { opacity: 0.8 },
 
-  number: { fontFamily: font.mono, fontSize: 11, color: color.muted, textAlign: 'center' },
-});
+  number: { fontFamily: font.mono, fontSize: 11, color: color.muted, textAlign: 'center' },});

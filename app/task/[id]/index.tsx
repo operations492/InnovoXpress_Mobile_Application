@@ -237,20 +237,17 @@ export default function TaskInfoScreen() {
             />
           ) : null}
           {/*
-            Shown only when there is an address to write to, rather than greyed
-            out on every job.
+            Dispatch as well, like Call and Text: this toolbar reaches the
+            operations desk. A sender's or receiver's own email, when an order
+            has one, sits on that party's card below.
 
-            No order in this system carries one — `senderEmail` and
-            `receiverEmail` are null on every row, because nothing in the console
-            collects them — so a permanently disabled fourth tile was teaching
-            drivers that a quarter of this toolbar does not work. If dispatch
-            ever starts capturing addresses, the button reappears on its own.
+            Hidden rather than greyed out when no address is configured.
           */}
-          {focus.email ? (
+          {env.dispatchEmail ? (
             <ActionTile
               label="Email"
               icon="mail"
-              onPress={() => sendEmail(focus.email, `Innovo Xpress ${task.orderNo}`)}
+              onPress={() => sendEmail(env.dispatchEmail, `Innovo Xpress ${task.orderNo}`)}
             />
           ) : null}
         </View>

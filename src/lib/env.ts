@@ -87,6 +87,9 @@ const supabaseAnonKey = clean(process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY);
  */
 const dispatchPhone = clean(process.env.EXPO_PUBLIC_DISPATCH_PHONE);
 
+/** The operations desk's email address, for the same reasons as the phone above. */
+const dispatchEmail = clean(process.env.EXPO_PUBLIC_DISPATCH_EMAIL);
+
 /**
  * Demo mode — the app runs entirely on fixtures, with no API and no Supabase.
  *
@@ -112,6 +115,8 @@ export const env = {
   supabaseAnonKey: supabaseAnonKey ?? '',
   /** Null when unconfigured — the UI hides the call rather than dialling nothing. */
   dispatchPhone,
+  /** Null when unconfigured — the UI hides the email button rather than opening an empty draft. */
+  dispatchEmail,
   /** See the constants above — fixed by the backend contract, not configurable. */
   locationIntervalMs: LOCATION_INTERVAL_MS,
   locationDistanceM: LOCATION_DISTANCE_M,
