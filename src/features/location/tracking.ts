@@ -312,6 +312,33 @@ export async function stop(): Promise<void> {
   await flush();
 }
 
+/**
+ * A fix taken now, sent to the server before this resolves.
+ *
+ * For arrival: the server judges the driver's distance from the stop on the
+ * last position it received, so the tap on "Arrive" must be preceded by a fix
+ * from where the driver is standing — not one from the heartbeat 40 seconds and
+ * half a kilometre ago. Goes through the ordinary location endpoint, so it works
+ * against a server that predates the arrival rule too.
+ *
+ * Null when no fix could be had (GPS off, cold start indoors). The upload itself
+ * failing is not an error here: the fix stays queued, and the server will say
+ * it has no recent position if that is what it is left with.
+ */
+export async function freshFix(): Promise<Location.LocationObject | null> {
+  if (env.demo) return null;
+  try {
+    const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+    const consignmentId = await buffer.getActiveConsignment();
+    await buffer.enqueue([toPing(current, consignmentId)]);
+    await flush();
+    return current;
+  } catch (e) {
+    if (__DEV__) console.warn('[loc] fresh fix failed —', e instanceof Error ? e.message : String(e));
+    return null;
+  }
+}
+
 /** One immediate fix, so clocking on puts the driver on the map without waiting. */
 export async function reportNow(): Promise<void> {
   if (env.demo) return;

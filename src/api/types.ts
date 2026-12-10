@@ -70,6 +70,12 @@ export interface Me {
    */
   timeZone?: string | null;
   /**
+   * How close, in metres, a driver must be to a stop to mark arrival — the
+   * server's ARRIVAL_RADIUS_M, sent beside `user` like `timeZone`. Optional: an
+   * older server omits it and the app uses 300.
+   */
+  arrivalRadiusM?: number | null;
+  /**
    * A link to the profile photo, already signed and good for about an hour,
    * or null when there is none — which is the normal case.
    *

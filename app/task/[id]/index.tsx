@@ -38,7 +38,11 @@ import {
   TASK_TYPE_LABELS,
 } from '@/features/tasks/statusFlow';
 import { useChangeStatus, useTask } from '@/features/tasks/queries';
+import { type ArrivalGate, useArrivalGate } from '@/features/tasks/arrival';
+import { CallDispatchButton } from '@/components/DispatchContact';
+import type { DialogAction } from '@/components/Dialog';
 import { formatAddress, formatStamp, formatWindow } from '@/lib/format';
+import { formatDistance, pinOf } from '@/lib/geo';
 import { callNumber, openNavigation, sendEmail, textNumber } from '@/lib/navigate';
 import { color, font, radius, shadow } from '@/theme/tokens';
 
@@ -79,7 +83,23 @@ export default function TaskInfoScreen() {
   // Proof captured offline for this job, not yet uploaded. See usePendingProof.
   const queuedProof = usePendingProof(task?.id);
 
-  const advance = useCallback(() => {
+  /*
+   * Arrival is only allowed near the stop. The server enforces it; this shows
+   * the distance on the button and unlocks it as the driver pulls in. When it
+   * will not unlock — a big site, bad GPS, a stop with no pin — dispatch marks
+   * the arrival from the console.
+   */
+  const arriveTarget =
+    plan?.kind === 'status' && (plan.target === 'AT_PICKUP' || plan.target === 'AT_DELIVERY')
+      ? plan.target
+      : null;
+  const arriveParty = arriveTarget === 'AT_PICKUP' ? task?.sender : task?.receiver;
+  const arrivePin = arriveTarget ? pinOf(arriveParty?.lat, arriveParty?.lng) : null;
+  const arrival = useArrivalGate(arriveTarget !== null, arrivePin);
+  const [checkingArrival, setCheckingArrival] = useState(false);
+  const stopName = arriveTarget === 'AT_PICKUP' ? 'pickup' : 'delivery address';
+
+  const advance = useCallback(async () => {
     if (!task || !plan) return;
 
     if (plan.kind === 'none') {
@@ -92,22 +112,40 @@ export default function TaskInfoScreen() {
       return;
     }
 
-    if (plan.target) {
-      changeStatus.mutate(
-        { status: plan.target },
-        {
-          onError: (e) => {
-            const conflict = e instanceof ApiError && e.isConflict;
-            void showDialog({
-              title: conflict ? 'This job moved on' : 'Could not update',
-              tone: conflict ? 'warn' : 'danger',
-              message: messageFor(e),
-            });
-          },
-        },
-      );
+    if (!plan.target) return;
+
+    if (arriveTarget) {
+      setCheckingArrival(true);
+      const verdict = await arrival.confirm().finally(() => setCheckingArrival(false));
+      if (verdict.state !== 'near' && verdict.state !== 'off') {
+        void showDialog({
+          title: verdict.state === 'locating' ? 'Location not found' : 'Not at the stop yet',
+          tone: 'warn',
+          icon: 'map-pin',
+          message: arrivalMessage(verdict, stopName, arrival.radiusM),
+          actions: dispatchActions(),
+        });
+        return;
+      }
     }
-  }, [task, plan, router, changeStatus]);
+
+    changeStatus.mutate(
+      { status: plan.target },
+      {
+        onError: (e) => {
+          const conflict = e instanceof ApiError && e.isConflict;
+          // 422 is the server's own arrival check refusing — offer dispatch.
+          const refused = e instanceof ApiError && e.status === 422;
+          void showDialog({
+            title: conflict ? 'This job moved on' : refused ? 'Not at the stop yet' : 'Could not update',
+            tone: conflict || refused ? 'warn' : 'danger',
+            message: messageFor(e),
+            ...(refused ? { actions: dispatchActions() } : {}),
+          });
+        },
+      },
+    );
+  }, [task, plan, router, changeStatus, arriveTarget, arrival, stopName]);
 
   if (isLoading) {
     return (
@@ -281,8 +319,8 @@ export default function TaskInfoScreen() {
            * entrance and not the other is how a driver ends up re-photographing
            * a stop they have already finished.
            */
-          busy={changeStatus.isPending || Boolean(queuedProof)}
-          onAdvance={advance}
+          busy={changeStatus.isPending || checkingArrival || Boolean(queuedProof)}
+          onAdvance={() => void advance()}
           onViewProof={(podLeg) => router.push(`/task/${task.id}/complete?leg=${podLeg}&view=1`)}
         />
 
@@ -472,18 +510,111 @@ export default function TaskInfoScreen() {
                 </Tiny>
               </View>
             ) : (
-              <PrimaryButton
-                label={plan.kind === 'none' ? 'Back to my tasks' : plan.label}
-                icon={
-                  plan.kind === 'proof' ? 'camera' : plan.kind === 'none' ? 'check' : 'arrow-right'
-                }
-                loading={changeStatus.isPending}
-                onPress={advance}
-              />
+              <>
+                <ArrivalHint gate={arrival.gate} stopName={stopName} radiusM={arrival.radiusM} />
+                <PrimaryButton
+                  label={plan.kind === 'none' ? 'Back to my tasks' : plan.label}
+                  icon={
+                    plan.kind === 'proof' ? 'camera' : plan.kind === 'none' ? 'check' : 'arrow-right'
+                  }
+                  loading={changeStatus.isPending || checkingArrival}
+                  disabled={arrival.gate.state === 'far' || arrival.gate.state === 'no-pin'}
+                  onPress={() => void advance()}
+                />
+              </>
             )}
           </>
         ) : null}
       </View>
+    </View>
+  );
+}
+
+/** Why the Arrive button is locked, or that it is about to unlock. */
+function arrivalMessage(gate: ArrivalGate, stopName: string, radiusM: number): string {
+  switch (gate.state) {
+    case 'far':
+      return (
+        `You are ${formatDistance(gate.distanceM)} from the ${stopName}. You can mark arrival ` +
+        `within ${radiusM} m. If you are there and it will not unlock, call dispatch to mark it.`
+      );
+    case 'no-pin':
+      return (
+        `This ${stopName} has no map pin, so your arrival cannot be checked. ` +
+        'Call dispatch to mark it.'
+      );
+    case 'locating':
+      return (
+        'Your location could not be found. Make sure location is on and try again, ' +
+        'or call dispatch to mark it.'
+      );
+    default:
+      return '';
+  }
+}
+
+/** "Call dispatch" first when a number is set, always with a way out. */
+function dispatchActions(): DialogAction[] {
+  const close: DialogAction = { label: 'OK', style: 'cancel' };
+  if (!env.dispatchPhone) return [close];
+  return [
+    {
+      label: 'Call dispatch',
+      style: 'primary',
+      onPress: () => callNumber(env.dispatchPhone, 'dispatch'),
+    },
+    close,
+  ];
+}
+
+/**
+ * The line above the button while the next step is an arrival.
+ *
+ * Said before the tap, not after: a locked button with no reason reads as a
+ * broken app. When it is locked, dispatch is one tap away.
+ */
+function ArrivalHint({
+  gate,
+  stopName,
+  radiusM,
+}: {
+  gate: ArrivalGate;
+  stopName: string;
+  radiusM: number;
+}) {
+  if (gate.state === 'off') return null;
+
+  if (gate.state === 'near') {
+    return (
+      <View style={styles.arrivalRow}>
+        <Icon name="map-pin" size={14} color={color.success} />
+        <Tiny style={[styles.arrivalText, { color: color.success }]}>
+          You are at the {stopName} ({formatDistance(gate.distanceM)} away).
+        </Tiny>
+      </View>
+    );
+  }
+
+  if (gate.state === 'locating') {
+    return (
+      <View style={styles.arrivalRow}>
+        <Icon name="crosshair" size={14} color={color.muted} />
+        <Tiny style={styles.arrivalText}>Checking your location…</Tiny>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.arrivalLocked}>
+      <View style={styles.arrivalRow}>
+        <Icon name="map-pin" size={14} color={color.warn} />
+        <Tiny style={[styles.arrivalText, { color: color.warn }]}>
+          {gate.state === 'far'
+            ? `${formatDistance(gate.distanceM)} from the ${stopName}. Arrive unlocks within ${radiusM} m.`
+            : `No map pin for this ${stopName}. Dispatch must mark your arrival.`}
+        </Tiny>
+      </View>
+      <CallDispatchButton compact />
     </View>
   );
 }
@@ -713,6 +844,9 @@ const styles = StyleSheet.create({
   quickHeadText: { flex: 1, fontSize: 11.5, color: color.muted },
   quickHeadName: { fontSize: 11.5, color: color.ink, fontFamily: font.bold },
   quickPhone: { fontFamily: font.mono, fontSize: 11.5, color: color.primary },
+  arrivalRow: { flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 8 },
+  arrivalText: { flex: 1, fontSize: 12, lineHeight: 16, color: color.muted },
+  arrivalLocked: { marginBottom: 10 },
   quickMissing: {
     marginHorizontal: 14,
     marginTop: 10,
