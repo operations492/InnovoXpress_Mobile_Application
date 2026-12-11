@@ -27,6 +27,7 @@ import { useMyHistory, useMyTasks } from '@/features/tasks/queries';
 import { isPickupDone } from '@/features/tasks/statusFlow';
 import { useNow } from '@/lib/clock';
 import { useShift } from '@/state/ShiftProvider';
+import { topBar } from '@/theme/bars';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -337,7 +338,7 @@ export default function TasksScreen() {
    * and shunt the list.
    */
   const header = (
-    <View style={[styles.bar, { paddingTop: insets.top + 6 }]}>
+    <View style={[topBar.bar, styles.bar, { paddingTop: insets.top + 8 }]}>
       <View style={styles.slot}>
         {showSearch ? (
           <>
@@ -365,7 +366,7 @@ export default function TasksScreen() {
               style={styles.logo}
               resizeMode="contain"
               accessibilityRole="image"
-              accessibilityLabel="Innovo Xpress"
+              accessibilityLabel="InnovoXpress"
             />
             <View style={styles.spacer} />
             <Pressable
@@ -437,9 +438,7 @@ export default function TasksScreen() {
          * see", so it switches to the matches actually found.
          */
         const count =
-          item.id === 'completed' && !filtering
-            ? completedTotal
-            : filtered[item.id].length;
+          item.id === 'completed' && !filtering ? completedTotal : filtered[item.id].length;
 
         return (
           <Pressable
@@ -464,7 +463,6 @@ export default function TasksScreen() {
           </Pressable>
         );
       })}
-
     </ScrollView>
   );
 
@@ -520,8 +518,8 @@ export default function TasksScreen() {
         <View style={styles.notice}>
           <Icon name="wifi-off" size={15} color={color.warn} />
           <Tiny style={styles.noticeText}>
-            Dispatch has not confirmed your shift — they cannot assign you new work yet. It
-            starts by itself once the app can reach the server.
+            Dispatch has not confirmed your shift — they cannot assign you new work yet. It starts
+            by itself once the app can reach the server.
           </Tiny>
         </View>
       ) : null}
@@ -821,34 +819,28 @@ function LaneEmpty({ lane }: { lane: Lane }) {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
+  // The navy, padding and rounded foot come from `topBar.bar`.
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
     paddingHorizontal: 16,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
   },
   // Fixed height, occupied or not, so the bar is the same size on every lane.
   // `gap` separates the search field from the filter button; the height is
   // fixed so the bar cannot resize with its contents.
-  slot: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, height: 40 },
+  slot: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    height: 40,
+  },
   // 26pt tall keeps the wordmark's 385:72 ratio at ~139pt wide.
   logo: { height: 26, width: 139 },
   spacer: { flex: 1 },
   // Same footprint as FilterButton, so the two read as a pair.
-  iconButton: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: color.surfaceSoft,
-    borderWidth: 1,
-    borderColor: color.line,
-  },
+  iconButton: topBar.iconButton,
   pressed: { opacity: 0.7 },
 
   /*
@@ -884,13 +876,20 @@ const styles = StyleSheet.create({
   },
   // Soft tint rather than a solid fill: three chips in full brand colour would
   // outshout the cards underneath, which are the actual content.
-  chipOn: { backgroundColor: color.primarySoft, borderColor: color.primaryBorder },
+  chipOn: {
+    backgroundColor: color.primarySoft,
+    borderColor: color.primaryBorder,
+  },
   chipPressed: { backgroundColor: color.surfaceSoft },
   chipLabel: { fontSize: 12.5, color: color.body, fontFamily: font.semibold },
   chipLabelOn: { color: color.primary, fontFamily: font.bold },
   // The count sits in the chip as text, not in a badge of its own. At this size
   // a nested pill is two borders and a background for two digits.
-  chipCount: { fontSize: 11.5, color: color.muted, fontFamily: font.monoMedium },
+  chipCount: {
+    fontSize: 11.5,
+    color: color.muted,
+    fontFamily: font.monoMedium,
+  },
   chipCountOn: { color: color.primary },
 
   notice: {
@@ -903,7 +902,12 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     backgroundColor: color.warnSoft,
   },
-  noticeText: { flex: 1, color: color.warn, fontFamily: font.medium, lineHeight: 17 },
+  noticeText: {
+    flex: 1,
+    color: color.warn,
+    fontFamily: font.medium,
+    lineHeight: 17,
+  },
 
   list: { padding: 14 },
   listEmpty: { flexGrow: 1 },
@@ -912,7 +916,13 @@ const styles = StyleSheet.create({
   // The empty state centres itself in the available space; the button sits
   // under it rather than inside it, so `EmptyState` stays the plain thing every
   // other screen uses.
-  noMatch: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 4, paddingBottom: 24 },
+  noMatch: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 4,
+    paddingBottom: 24,
+  },
 
   footer: { alignItems: 'center', gap: 7, paddingTop: 18, paddingBottom: 4 },
   footerText: { fontFamily: font.mono, fontSize: 11, color: color.muted },

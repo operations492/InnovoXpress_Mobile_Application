@@ -1,6 +1,7 @@
 import { Linking, Platform, Share } from 'react-native';
 
 import { showDialog } from '@/components/Dialog';
+import { formatPhone, toDialable } from '@/lib/phone';
 
 /**
  * Hand a destination to the phone's own map app.
@@ -129,13 +130,13 @@ export async function openNavigation(d: Destination): Promise<void> {
  */
 function dial(scheme: 'tel' | 'sms', phone: string, who: string | undefined) {
   const label = scheme === 'tel' ? 'call' : 'message';
-  void Linking.openURL(`${scheme}:${phone.replace(/\s+/g, '')}`).catch(() => {
+  void Linking.openURL(`${scheme}:${toDialable(phone)}`).catch(() => {
     void showDialog({
       title: `Cannot ${label} from this phone`,
       tone: 'danger',
       message:
         `Nothing on this device is set up to ${label} ${who ?? 'this contact'}.\n\n` +
-        `The number is ${phone} — dial it by hand if you need to.`,
+        `The number is ${formatPhone(phone)} — dial it by hand if you need to.`,
     });
   });
 }

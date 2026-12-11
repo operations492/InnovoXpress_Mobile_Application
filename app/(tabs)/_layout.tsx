@@ -46,6 +46,7 @@ export default function TabsLayout() {
         tabBarActiveTintColor: color.primary,
         tabBarInactiveTintColor: color.muted,
         tabBarStyle: [styles.bar, { height: BASE_BAR + bottom, paddingBottom: bottom }],
+        sceneStyle: { backgroundColor: color.bgCanvas },
         tabBarLabelStyle: styles.label,
         tabBarItemStyle: styles.item,
         // 44pt is the minimum comfortable target, and this is tapped with gloves
@@ -132,6 +133,13 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: color.line,
     paddingTop: 8,
+    // A faint lift, so the bar reads as the app's own and not as part of the
+    // phone's navigation bar beneath it.
+    shadowColor: color.ink,
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: -2 },
+    elevation: 8,
   },
   item: { paddingVertical: 2 },
   badge: {

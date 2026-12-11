@@ -149,7 +149,7 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
     throw new ApiError(
       0,
       'NETWORK',
-      'Cannot reach the Innovo Xpress server. Your work is saved and will send when you are back online.',
+      'Cannot reach the InnovoXpress server. Your work is saved and will send when you are back online.',
       { cause },
     );
   } finally {

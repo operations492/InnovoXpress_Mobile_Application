@@ -1,6 +1,6 @@
-# Innovo Xpress — Driver App
+# InnovoXpress — Driver App
 
-A React Native (Expo SDK 57) app for Innovo Xpress couriers. It runs against the
+A React Native (Expo SDK 57) app for InnovoXpress couriers. It runs against the
 existing `InnovoXpress-Management-System-Backend` **without any change to it** —
 every endpoint used here already existed and is already driver-authorised.
 

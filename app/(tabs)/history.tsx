@@ -16,6 +16,7 @@ import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Display, Mono, SectionLabel, Small, Tiny } from '@/components/Text';
 import { useMyHistory } from '@/features/tasks/queries';
 import { dayKey, formatClock, formatDayLabel, formatDuration } from '@/lib/format';
+import { topBar } from '@/theme/bars';
 import { color, font, radius, shadow } from '@/theme/tokens';
 
 /**
@@ -89,7 +90,12 @@ export default function HistoryScreen() {
       const key = dayKey(iso);
       const existing = byDay.get(key);
       if (existing) existing.data.push(task);
-      else byDay.set(key, { title: formatDayLabel(iso), at: new Date(iso).getTime(), data: [task] });
+      else
+        byDay.set(key, {
+          title: formatDayLabel(iso),
+          at: new Date(iso).getTime(),
+          data: [task],
+        });
     }
 
     const list = [...byDay.values()].sort((a, b) => b.at - a.at);
@@ -106,9 +112,9 @@ export default function HistoryScreen() {
   }, [data]);
 
   const header = (
-    <View style={[styles.head, { paddingTop: insets.top + 8 }]}>
-      <Display style={styles.title}>History</Display>
-      <Small>
+    <View style={[topBar.bar, { paddingTop: insets.top + 8 }]}>
+      <Display style={topBar.title}>History</Display>
+      <Small style={topBar.subtitle}>
         {total === 0
           ? 'Nothing completed yet'
           : today > 0
@@ -257,14 +263,6 @@ function HistoryRow({ task, onPress }: { task: DriverTask; onPress: () => void }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
-  head: {
-    paddingHorizontal: 18,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
-  },
-  title: { fontSize: 20 },
 
   list: { padding: 14 },
   listEmpty: { flexGrow: 1 },
@@ -314,7 +312,13 @@ const styles = StyleSheet.create({
   body: { flex: 1, gap: 2 },
   name: { fontFamily: font.semibold, fontSize: 14.5, color: color.ink },
   line: { fontSize: 12, color: color.muted },
-  facts: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 5, marginTop: 3 },
+  facts: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 3,
+  },
   order: { fontFamily: font.mono, fontSize: 11, color: color.muted },
   fact: { fontSize: 11, color: color.faint },
   transit: { fontSize: 11, color: color.successText, fontFamily: font.medium },

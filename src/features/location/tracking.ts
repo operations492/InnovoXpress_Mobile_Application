@@ -282,7 +282,7 @@ export async function start(): Promise<void> {
           // Android 10+ kills background location without a visible service.
           // The notification is the OS's honesty requirement, and ours too.
           foregroundService: {
-            notificationTitle: 'Innovo Xpress — on shift',
+            notificationTitle: 'InnovoXpress — on shift',
             notificationBody: 'Sharing your position with dispatch until you clock off.',
             notificationColor: '#4B3FCF',
             killServiceOnDestroy: false,

@@ -24,7 +24,7 @@ import type {
 } from './types';
 
 /**
- * Every driver-reachable route on the Innovo Xpress API, and nothing else.
+ * Every driver-reachable route on the InnovoXpress API, and nothing else.
  *
  * The console's endpoints (`GET /consignments`, `/reference`, `/map`, `/chat`)
  * are operator+ and answer 403 to a driver token, so they are deliberately

@@ -285,7 +285,7 @@ export default function TaskInfoScreen() {
             <ActionTile
               label="Email"
               icon="mail"
-              onPress={() => sendEmail(env.dispatchEmail, `Innovo Xpress ${task.orderNo}`)}
+              onPress={() => sendEmail(env.dispatchEmail, `InnovoXpress ${task.orderNo}`)}
             />
           ) : null}
         </View>

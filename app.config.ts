@@ -51,7 +51,7 @@ const apnsMode = process.env.APNS_ENV === 'production' ? 'production' : 'develop
  */
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
-  name: 'Innovo Xpress Driver',
+  name: 'InnovoXpress Driver',
   slug: 'innovo-driver-app',
   /**
    * The Expo account that owns this project, and therefore the FCM and APNs
@@ -81,13 +81,13 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       // only after "When In Use" has been granted, which is why the app asks in
       // that order (see src/features/location/tracking.ts).
       NSLocationWhenInUseUsageDescription:
-        'Innovo Xpress shows dispatch where you are while you are on shift, so jobs can be routed to the nearest driver.',
+        'InnovoXpress shows dispatch where you are while you are on shift, so jobs can be routed to the nearest driver.',
       NSLocationAlwaysAndWhenInUseUsageDescription:
-        'Innovo Xpress keeps reporting your position while you are on shift, even when the app is in the background, so dispatch can see your run in progress.',
+        'InnovoXpress keeps reporting your position while you are on shift, even when the app is in the background, so dispatch can see your run in progress.',
       NSCameraUsageDescription:
-        'Innovo Xpress uses the camera to photograph proof of pickup and delivery.',
+        'InnovoXpress uses the camera to photograph proof of pickup and delivery.',
       NSPhotoLibraryUsageDescription:
-        'Innovo Xpress lets you attach an existing photo as proof of pickup or delivery.',
+        'InnovoXpress lets you attach an existing photo as proof of pickup or delivery.',
       UIBackgroundModes: ['location', 'fetch'],
       ITSAppUsesNonExemptEncryption: false,
     },
@@ -173,9 +173,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     [
       'expo-splash-screen',
       {
-        // The full wordmark (385x72), so it is drawn wider than a square mark.
+        // A square with the wordmark across its middle (180 of 288dp). Android
+        // shows only the central circle — two thirds — of this icon, so a
+        // wordmark drawn edge to edge had both ends cut off.
         image: './assets/splash-icon.png',
-        imageWidth: 260,
+        imageWidth: 288,
         resizeMode: 'contain',
         backgroundColor: '#EFEFF5',
       },
@@ -184,9 +186,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-location',
       {
         locationAlwaysAndWhenInUsePermission:
-          'Innovo Xpress keeps reporting your position while you are on shift, even when the app is in the background.',
+          'InnovoXpress keeps reporting your position while you are on shift, even when the app is in the background.',
         locationWhenInUsePermission:
-          'Innovo Xpress shows dispatch where you are while you are on shift.',
+          'InnovoXpress shows dispatch where you are while you are on shift.',
         isAndroidBackgroundLocationEnabled: true,
         isAndroidForegroundServiceEnabled: true,
       },
@@ -234,9 +236,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-image-picker',
       {
         photosPermission:
-          'Innovo Xpress lets you attach an existing photo as proof of pickup or delivery.',
+          'InnovoXpress lets you attach an existing photo as proof of pickup or delivery.',
         cameraPermission:
-          'Innovo Xpress uses the camera to photograph proof of pickup and delivery.',
+          'InnovoXpress uses the camera to photograph proof of pickup and delivery.',
       },
     ],
   ],
