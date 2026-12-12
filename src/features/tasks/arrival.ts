@@ -17,7 +17,7 @@ import { useMe } from './queries';
  *
  * Only a preview of the server's rule — the server refuses AT_PICKUP /
  * AT_DELIVERY from a driver outside the radius whatever this says. It exists so
- * the button can explain itself ("1.4 km away") instead of the driver finding
+ * the button can explain itself instead of the driver finding
  * out from an error, and so it unlocks by itself as they pull in.
  */
 export type ArrivalGate =

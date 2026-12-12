@@ -146,6 +146,7 @@ async function send(entry: PendingUpload): Promise<void> {
       entry.document,
       entry.leg,
       files.signature,
+      entry.signerName,
     );
     return;
   }

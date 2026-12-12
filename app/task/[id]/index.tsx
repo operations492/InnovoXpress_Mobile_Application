@@ -5,7 +5,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   MapView,
   Marker,
-  Polyline,
   PROVIDER_DEFAULT,
   type MapViewHandle,
   type Region,
@@ -42,7 +41,8 @@ import { type ArrivalGate, useArrivalGate } from '@/features/tasks/arrival';
 import { CallDispatchButton } from '@/components/DispatchContact';
 import type { DialogAction } from '@/components/Dialog';
 import { formatAddress, formatStamp, formatWindow } from '@/lib/format';
-import { formatDistance, pinOf } from '@/lib/geo';
+import * as Location from 'expo-location';
+import { distanceMetres, pinOf } from '@/lib/geo';
 import { callNumber, openNavigation, sendEmail, textNumber } from '@/lib/navigate';
 import { color, font, radius, shadow } from '@/theme/tokens';
 
@@ -122,7 +122,7 @@ export default function TaskInfoScreen() {
           title: verdict.state === 'locating' ? 'Location not found' : 'Not at the stop yet',
           tone: 'warn',
           icon: 'map-pin',
-          message: arrivalMessage(verdict, stopName, arrival.radiusM),
+          message: arrivalMessage(verdict, stopName),
           actions: dispatchActions(),
         });
         return;
@@ -137,7 +137,11 @@ export default function TaskInfoScreen() {
           // 422 is the server's own arrival check refusing — offer dispatch.
           const refused = e instanceof ApiError && e.status === 422;
           void showDialog({
-            title: conflict ? 'This job moved on' : refused ? 'Not at the stop yet' : 'Could not update',
+            title: conflict
+              ? 'This job moved on'
+              : refused
+                ? 'Not at the stop yet'
+                : 'Could not update',
             tone: conflict || refused ? 'warn' : 'danger',
             message: messageFor(e),
             ...(refused ? { actions: dispatchActions() } : {}),
@@ -211,11 +215,7 @@ export default function TaskInfoScreen() {
           it does, not after.
         */}
         <View style={styles.quickHead}>
-          <Icon
-            name={leg === 'PICKUP' ? 'package' : 'map-pin'}
-            size={13}
-            color={color.primary}
-          />
+          <Icon name={leg === 'PICKUP' ? 'package' : 'map-pin'} size={13} color={color.primary} />
           <Tiny style={styles.quickHeadText} numberOfLines={1}>
             {leg === 'PICKUP' ? 'Pickup contact' : 'Delivery contact'} ·{' '}
             <Tiny style={styles.quickHeadName}>{focus.name}</Tiny>
@@ -297,8 +297,8 @@ export default function TaskInfoScreen() {
         */}
         {!focus.phone ? (
           <Tiny style={styles.quickMissing}>
-            This order has no phone number for {focus.name}. Message dispatch in Chat if you need
-            to reach them.
+            This order has no phone number for {focus.name}. Message dispatch in Chat if you need to
+            reach them.
           </Tiny>
         ) : null}
 
@@ -424,7 +424,12 @@ export default function TaskInfoScreen() {
           ) : null}
 
           {task.generalNote ? (
-            <DetailRow icon="file-text" label="Instructions for this job" value={task.generalNote} last />
+            <DetailRow
+              icon="file-text"
+              label="Instructions for this job"
+              value={task.generalNote}
+              last
+            />
           ) : (
             <DetailRow icon="user" label="Assigned to" value={task.driver?.name ?? '—'} last />
           )}
@@ -447,7 +452,11 @@ export default function TaskInfoScreen() {
                 {e.note ? <Small style={styles.eventNote}>{e.note}</Small> : null}
                 <Tiny style={styles.eventMeta}>
                   {formatStamp(e.recordedAt)}
-                  {e.driver?.name ? ` · ${e.driver.name}` : e.actorEmail ? ` · ${e.actorEmail}` : ''}
+                  {e.driver?.name
+                    ? ` · ${e.driver.name}`
+                    : e.actorEmail
+                      ? ` · ${e.actorEmail}`
+                      : ''}
                 </Tiny>
               </View>
             </View>
@@ -511,11 +520,15 @@ export default function TaskInfoScreen() {
               </View>
             ) : (
               <>
-                <ArrivalHint gate={arrival.gate} stopName={stopName} radiusM={arrival.radiusM} />
+                <ArrivalHint gate={arrival.gate} stopName={stopName} />
                 <PrimaryButton
                   label={plan.kind === 'none' ? 'Back to my tasks' : plan.label}
                   icon={
-                    plan.kind === 'proof' ? 'camera' : plan.kind === 'none' ? 'check' : 'arrow-right'
+                    plan.kind === 'proof'
+                      ? 'camera'
+                      : plan.kind === 'none'
+                        ? 'check'
+                        : 'arrow-right'
                   }
                   loading={changeStatus.isPending || checkingArrival}
                   disabled={arrival.gate.state === 'far' || arrival.gate.state === 'no-pin'}
@@ -531,12 +544,12 @@ export default function TaskInfoScreen() {
 }
 
 /** Why the Arrive button is locked, or that it is about to unlock. */
-function arrivalMessage(gate: ArrivalGate, stopName: string, radiusM: number): string {
+function arrivalMessage(gate: ArrivalGate, stopName: string): string {
   switch (gate.state) {
     case 'far':
       return (
-        `You are ${formatDistance(gate.distanceM)} from the ${stopName}. You can mark arrival ` +
-        `within ${radiusM} m. If you are there and it will not unlock, call dispatch to mark it.`
+        `You are not at the ${stopName} yet. You can mark arrival once you get there. ` +
+        'If you are already there and it will not let you, call dispatch to mark it.'
       );
     case 'no-pin':
       return (
@@ -573,15 +586,7 @@ function dispatchActions(): DialogAction[] {
  * Said before the tap, not after: a locked button with no reason reads as a
  * broken app. When it is locked, dispatch is one tap away.
  */
-function ArrivalHint({
-  gate,
-  stopName,
-  radiusM,
-}: {
-  gate: ArrivalGate;
-  stopName: string;
-  radiusM: number;
-}) {
+function ArrivalHint({ gate, stopName }: { gate: ArrivalGate; stopName: string }) {
   if (gate.state === 'off') return null;
 
   if (gate.state === 'near') {
@@ -589,7 +594,7 @@ function ArrivalHint({
       <View style={styles.arrivalRow}>
         <Icon name="map-pin" size={14} color={color.success} />
         <Tiny style={[styles.arrivalText, { color: color.success }]}>
-          You are at the {stopName} ({formatDistance(gate.distanceM)} away).
+          You are at the {stopName}. You can mark arrival.
         </Tiny>
       </View>
     );
@@ -610,7 +615,7 @@ function ArrivalHint({
         <Icon name="map-pin" size={14} color={color.warn} />
         <Tiny style={[styles.arrivalText, { color: color.warn }]}>
           {gate.state === 'far'
-            ? `${formatDistance(gate.distanceM)} from the ${stopName}. Arrive unlocks within ${radiusM} m.`
+            ? `Not at the ${stopName} yet. This unlocks when you arrive.`
             : `No map pin for this ${stopName}. Dispatch must mark your arrival.`}
         </Tiny>
       </View>
@@ -619,40 +624,72 @@ function ArrivalHint({
   );
 }
 
+/** Until the parcel is collected the driver is heading to the pickup; after, to the drop. */
+const HEADING_TO_PICKUP: ReadonlySet<TaskDetail['status']> = new Set([
+  'UNASSIGNED',
+  'ASSIGNED',
+  'EN_ROUTE_TO_PICKUP',
+  'AT_PICKUP',
+]);
+
 /**
- * The map header.
+ * Further than this and the driver is not "on the way" in any useful sense —
+ * framing both would zoom out to a whole province. Show the stop alone.
+ */
+const FRAME_WITH_ME_MAX_M = 150_000;
+
+/**
+ * The map header: where the driver is, and the one stop they are heading to.
  *
- * Rendered only when the order has coordinates. The console pins both ends when
+ * Only the current stop, because that is the only one the driver is acting on —
+ * the pickup before collection, the drop after. No line between them: a
+ * straight line is not the road, and the driver's navigation app draws the real
+ * route.
+ *
+ * Rendered only when that stop has coordinates. The console pins both ends when
  * an order is created, but older rows and seeded data may not have them, and a
  * map centred on null island is worse than no map at all.
  */
 function TaskMap({ task }: { task: TaskDetail }) {
   const ref = useRef<MapViewHandle>(null);
 
-  // Memoised because `region` below depends on them: a fresh object literal on
-  // every render would make that useMemo recompute every time and memoise
-  // nothing.
-  const pickup = useMemo(
-    () =>
-      task.sender.lat != null && task.sender.lng != null
-        ? { latitude: task.sender.lat, longitude: task.sender.lng }
-        : null,
-    [task.sender.lat, task.sender.lng],
-  );
-  const drop = useMemo(
-    () =>
-      task.receiver.lat != null && task.receiver.lng != null
-        ? { latitude: task.receiver.lat, longitude: task.receiver.lng }
-        : null,
-    [task.receiver.lat, task.receiver.lng],
-  );
+  const toPickup = HEADING_TO_PICKUP.has(task.status);
+  const party = toPickup ? task.sender : task.receiver;
+
+  // Memoised because `region` below depends on it: a fresh object literal on
+  // every render would make that useMemo recompute every time.
+  const stop = useMemo(() => {
+    const pin = pinOf(party.lat, party.lng);
+    return pin ? { latitude: pin.lat, longitude: pin.lng } : null;
+  }, [party.lat, party.lng]);
+
+  /*
+   * The driver's position, read ONCE for the framing. The dot itself is kept
+   * fresh by the map (`showsUserLocation`); re-framing on every fix would yank
+   * the view away from wherever the driver has panned to.
+   */
+  const [me, setMe] = useState<{ latitude: number; longitude: number } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void Location.getLastKnownPositionAsync()
+      .then((fix) => {
+        if (alive && fix) setMe({ latitude: fix.coords.latitude, longitude: fix.coords.longitude });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const region = useMemo<Region | null>(() => {
-    const points = [pickup, drop].filter(Boolean) as {
-      latitude: number;
-      longitude: number;
-    }[];
-    if (points.length === 0) return null;
+    if (!stop) return null;
+    const near =
+      me &&
+      distanceMetres(
+        { lat: me.latitude, lng: me.longitude },
+        { lat: stop.latitude, lng: stop.longitude },
+      ) <= FRAME_WITH_ME_MAX_M;
+    const points = near ? [stop, me] : [stop];
 
     const lats = points.map((p) => p.latitude);
     const lngs = points.map((p) => p.longitude);
@@ -669,14 +706,16 @@ function TaskMap({ task }: { task: TaskDetail }) {
       latitudeDelta: Math.max((maxLat - minLat) * 1.6, 0.02),
       longitudeDelta: Math.max((maxLng - minLng) * 1.6, 0.02),
     };
-  }, [pickup, drop]);
+  }, [stop, me]);
 
-  if (!region) {
+  const stopLabel = toPickup ? 'pickup' : 'delivery';
+
+  if (!region || !stop) {
     return (
       <View style={styles.mapFallback}>
         <Icon name="map-pin" size={22} color={color.faint} />
         <Small style={styles.mapFallbackText}>
-          This order has no map pins. Navigate still works — it falls back to the address.
+          The {stopLabel} has no map pin. Navigate still works — it uses the address.
         </Small>
       </View>
     );
@@ -697,37 +736,20 @@ function TaskMap({ task }: { task: TaskDetail }) {
         rotateEnabled={false}
         pitchEnabled={false}
       >
-        {pickup ? (
-          <Marker
-            coordinate={pickup}
-            title="Pickup"
-            description={task.sender.name}
-            pinColor={color.muted}
-          />
-        ) : null}
-        {drop ? (
-          <Marker
-            coordinate={drop}
-            title="Delivery"
-            description={task.receiver.name}
-            pinColor={color.primary}
-          />
-        ) : null}
-        {pickup && drop ? (
-          <Polyline
-            coordinates={[pickup, drop]}
-            strokeColor={color.primary}
-            strokeWidth={3}
-            // Dashed on purpose: this is the straight line between two stops, not
-            // a driven route. Solid would imply a road that is not there.
-            lineDashPattern={[8, 8]}
-          />
-        ) : null}
+        <Marker
+          coordinate={stop}
+          title={toPickup ? 'Pickup' : 'Delivery'}
+          description={party.name}
+          pinColor={toPickup ? color.warn : color.primary}
+          label={toPickup ? 'P' : 'D'}
+        />
       </MapView>
 
       <View style={styles.mapLabel}>
         <Tiny style={styles.mapLabelText}>
-          {task.receiver.city} · {task.taskType === 'PICKUP' ? 'pickup' : 'drop'}
+          {task.status === 'DELIVERED'
+            ? `Delivered · ${party.city}`
+            : `Heading to ${stopLabel} · ${party.city}`}
         </Tiny>
       </View>
 
@@ -739,7 +761,7 @@ function TaskMap({ task }: { task: TaskDetail }) {
       */}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="Recentre the map on both stops"
+        accessibilityLabel={`Recentre the map on you and the ${stopLabel}`}
         onPress={() => ref.current?.animateToRegion(region, 300)}
         style={({ pressed }) => [styles.mapRecenter, pressed ? { opacity: 0.75 } : null]}
         hitSlop={6}

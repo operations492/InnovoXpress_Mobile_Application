@@ -35,7 +35,10 @@ export function distanceMetres(a: LatLng, b: LatLng): number {
 }
 
 /** A stop with no usable pin: missing, or the 0,0 a failed geocode leaves behind. */
-export function pinOf(lat: number | null | undefined, lng: number | null | undefined): LatLng | null {
+export function pinOf(
+  lat: number | null | undefined,
+  lng: number | null | undefined,
+): LatLng | null {
   if (typeof lat !== 'number' || typeof lng !== 'number') return null;
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
   if (lat === 0 && lng === 0) return null;
@@ -52,10 +55,4 @@ export function pinOf(lat: number | null | undefined, lng: number | null | undef
 export function allowedMetres(radiusM: number, accuracyM: number | null | undefined): number {
   const slack = Math.min(Math.max(accuracyM ?? 0, 0), MAX_ACCURACY_SLACK_M);
   return Math.min(radiusM + slack, MAX_ARRIVAL_M);
-}
-
-/** "450 m" under a kilometre, "1.4 km" above. */
-export function formatDistance(m: number): string {
-  if (m < 1000) return `${Math.max(10, Math.round(m / 10) * 10)} m`;
-  return `${(m / 1000).toFixed(m < 10_000 ? 1 : 0)} km`;
 }
