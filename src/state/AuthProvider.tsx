@@ -33,7 +33,7 @@ const AuthContext = createContext<AuthValue | null>(null);
 function readableAuthError(message: string): string {
   const m = message.toLowerCase();
   if (m.includes('invalid login credentials')) {
-    return 'That email and password do not match an Innovo Xpress account.';
+    return 'That email and password do not match an InnovoXpress account.';
   }
   if (m.includes('email not confirmed')) {
     return 'This account has not been confirmed yet. Ask dispatch to finish setting it up.';

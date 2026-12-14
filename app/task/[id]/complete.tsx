@@ -53,7 +53,11 @@ import { color, font, radius } from '@/theme/tokens';
  * moves, and everything above it exists to make sure that moment is right.
  */
 export default function CompleteTaskScreen() {
-  const { id, leg: legParam, view } = useLocalSearchParams<{
+  const {
+    id,
+    leg: legParam,
+    view,
+  } = useLocalSearchParams<{
     id: string;
     leg?: string;
     view?: string;
@@ -96,7 +100,6 @@ export default function CompleteTaskScreen() {
   // Proof for THIS leg already sitting in the outbox — see the guard below.
   const queuedProof = usePendingProof(task?.id, leg);
 
-
   const party = leg === 'PICKUP' ? task?.sender : task?.receiver;
 
   // Pre-filled with whoever the order says is at this end, and replaced the
@@ -105,7 +108,7 @@ export default function CompleteTaskScreen() {
   // render, and can never clobber what has already been typed.
   const receivedBy = typedReceivedBy ?? party?.name ?? '';
 
-    // Drop the signature PNG from the cache if the driver leaves without sending.
+  // Drop the signature PNG from the cache if the driver leaves without sending.
   useEffect(
     () => () => {
       if (signature) discardFile(signature.uri);
@@ -194,7 +197,7 @@ export default function CompleteTaskScreen() {
 
       setBusyDoc({ kind: doc.kind, action: 'sign' });
       try {
-        await endpoints.signDocument(task.id, doc.kind, leg, file);
+        await endpoints.signDocument(task.id, doc.kind, leg, file, signedByName);
         discardFile(file.uri);
         await paperwork.refresh();
       } catch (e) {
@@ -214,6 +217,7 @@ export default function CompleteTaskScreen() {
           document: doc.kind,
           label: doc.label,
           signature: file,
+          signerName: signedByName,
         });
         discardFile(file.uri);
         await paperwork.refresh();
@@ -231,7 +235,7 @@ export default function CompleteTaskScreen() {
         setBusyDoc(null);
       }
     },
-    [task, leg, paperwork],
+    [task, leg, paperwork, signedByName],
   );
 
   const onSignature = useCallback(
@@ -318,7 +322,6 @@ export default function CompleteTaskScreen() {
          */
         idempotencyKey,
       });
-
     } catch (queueError) {
       // Loud, not quiet: reaching here means the driver is about to be told
       // their proof could not be saved at all, which is the worst outcome this
@@ -332,235 +335,235 @@ export default function CompleteTaskScreen() {
   }, [task, photo, signature, counted, leg, signedByName, note, idempotencyKey]);
 
   /** Leave it queued and tell the driver it is safe. Returns true if we navigated away. */
-  const keepQueued = useCallback(async (stashedId: string): Promise<boolean> => {
-    if (!task) return false;
-
-    /*
-     * Hand it to the queue for real.
-     *
-     * Until now the entry existed only as insurance against this screen dying
-     * mid-upload, and was deliberately invisible — unsendable by the background
-     * sender, and not described anywhere as waiting. Arming it is the moment the
-     * stop genuinely becomes the queue's problem rather than this screen's.
-     */
-    /*
-     * If the entry is gone, say so rather than reassuring.
-     *
-     * It can be: the index can be lost to a truncated write, or cleared by a
-     * sign-out that raced this upload. Telling the driver their proof is saved
-     * when nothing holds it is the one lie this screen must never tell, so a
-     * failed arm falls through to the ordinary error — which keeps their photo
-     * and signature on screen to try again.
-     */
-    if (!(await podOutbox.arm(stashedId))) {
-      console.warn('[pod] stash vanished before it could be queued:', stashedId);
-      return false;
-    }
-
-    /*
-     * Try again straight away, in the background.
-     *
-     * Giving up on a request is not the same as knowing it failed. A timeout
-     * means the server was never heard from — it may well have stored the proof
-     * and simply answered too slowly, which is exactly what happened in testing:
-     * the stop was delivered server-side while the driver was being told it
-     * would send later.
-     *
-     * Replaying the idempotency key settles it in one round trip. If the proof
-     * did land, the server returns it, the entry is removed, and the job stops
-     * claiming to be sending within a second or two instead of up to a minute.
-     * If we really are in a tunnel this fails like everything else and the
-     * backoff takes over, costing nothing.
-     *
-     * Not awaited: the driver is about to read a dialog and walk away, and
-     * should not wait on a request whose answer no longer changes what they do.
-     */
-    void proofSync.flush();
-
-    // Safe now: the bytes are in the outbox, so the cache copies are no longer
-    // the only ones.
-    if (signature) discardFile(signature.uri);
-    setSignature(null);
-
-    await showDialog({
-      title: 'Saved — will send when you have signal',
-      tone: 'warn',
-      icon: 'wifi-off',
-      message:
-        `${leg === 'PICKUP' ? 'Pickup' : 'Delivery'} proof for ${task.orderNo} is stored on your ` +
-        'phone and will upload by itself once you are back online. You can carry on with your run.',
-      actions: [{ label: 'Continue', style: 'primary' }],
-    });
-
-    router.replace(`/task/${task.id}`);
-    return true;
-  }, [task, signature, leg, router]);
-
-  const send = useCallback(
-    async () => {
-      if (!ready || !task || !photo || !signature || counted === null || busy) return;
-
-      setBusy(true);
+  const keepQueued = useCallback(
+    async (stashedId: string): Promise<boolean> => {
+      if (!task) return false;
 
       /*
-       * On disk before a single byte goes over the network.
+       * Hand it to the queue for real.
        *
-       * Null means even the local write failed — no space, no filesystem — and
-       * there is nothing to fall back to, so the attempt proceeds anyway rather
-       * than refusing: an upload that works is still better than stopping here,
-       * and a failure after this point reports itself the way it always did.
+       * Until now the entry existed only as insurance against this screen dying
+       * mid-upload, and was deliberately invisible — unsendable by the background
+       * sender, and not described anywhere as waiting. Arming it is the moment the
+       * stop genuinely becomes the queue's problem rather than this screen's.
        */
-      const stashedId = await stashProof();
-      if (stashedId) podOutbox.markInFlight(stashedId);
-
-      try {
-        await capture.mutateAsync({
-          leg,
-          photo,
-          signature,
-          signedByName,
-          itemCount: counted,
-          note: note.trim() || undefined,
-          idempotencyKey,
-          /*
-           * Fifteen seconds, not the ninety a background upload gets.
-           *
-           * A dead zone does not refuse a connection, it swallows it — there is
-           * no response to fail on, so the request hangs until it times out. At
-           * the default that is a driver standing at a door for a minute and a
-           * half with a spinner, long enough to give up and kill the app, which
-           * is the one way the capture can still be lost.
-           *
-           * Abandoning a slow-but-working upload costs nothing in correctness —
-           * it goes to the queue and is retried with the full timeout, and the
-           * idempotency key makes that free even if the abandoned attempt did
-           * land. It costs something in HONESTY though, which is why this is no
-           * longer fifteen: at fifteen seconds a photo that was uploading
-           * perfectly well got abandoned, the driver was told it would send
-           * later, and the job sat showing "Sending" for a minute after it had
-           * already been delivered.
-           *
-           * Thirty is comfortably past a normal capture on a weak signal while
-           * still being a bounded wait at a customer's door.
-           */
-          timeoutMs: 30_000,
-        });
-
-        /*
-         * Sent, so the insurance copy comes straight back out.
-         *
-         * Leaving it would have the background sender upload the same stop
-         * again — harmless, because the idempotency key turns the replay into a
-         * no-op, but it would spend a driver's data on a photo the server
-         * already has.
-         */
-        if (stashedId) await podOutbox.remove(stashedId);
-
-        // The signature file has served its purpose the moment the server has it.
-        discardFile(signature.uri);
-        setSignature(null);
-
-        router.replace(`/task/${task.id}`);
-      } catch (e) {
-        /*
-         * No signal is not a failure — it is the normal condition of the places
-         * proof gets captured, and the one case where the driver must still be
-         * able to walk away from the stop.
-         *
-         * Deliberately narrow: ONLY a transport failure queues. Everything the
-         * server actually answered — a validation error, a conflict, a refusal —
-         * behaves exactly as it did before, because queuing those would hide a
-         * real problem behind a reassuring message and retry it forever.
-         */
-        /*
-         * One rule, shared with the sender.
-         *
-         * These used to disagree: this screen treated anything that was not a
-         * transport failure as permanent, so a 401 from a token that expired
-         * while the phone sat in a pocket — or a 503 during a deploy — deleted
-         * the on-disk copy at the door, while the sender would have retried both
-         * happily. Whether a failure is worth keeping is one question and it now
-         * has one answer.
-         */
-        if (stashedId && isRetryable(e)) {
-          const queued = await keepQueued(stashedId);
-          if (queued) return;
-        }
-
-        /*
-         * Permanent: the server looked at this and will say the same thing
-         * forever, so the stashed copy goes rather than being retried.
-         *
-         * The driver's photo and signature stay on screen, untouched, exactly as
-         * they did before any of this existed: a rejected count can be corrected
-         * and sent again without walking back to the door.
-         */
-        if (stashedId) await podOutbox.remove(stashedId);
-
-        /*
-         * A 409 here is usually paperwork, not a closed stop.
-         *
-         * The server refuses proof while a document that had to be signed at
-         * this stop is unsigned — which happens when the operator ticked the box
-         * after this screen loaded its list. Re-reading tells us which it was,
-         * and puts the newly-required document on screen so the driver can act
-         * on it rather than reading a message about a job being "already
-         * closed" that is still sitting in front of them.
-         */
-        if (e instanceof ApiError && e.isConflict) {
-          await paperwork.refresh();
-          if (paperwork.outstanding.length > 0) {
-            void showDialog({
-              title: 'Paperwork still to sign',
-              tone: 'warn',
-              icon: 'edit-3',
-              message: messageFor(e),
-              actions: [{ label: 'Got it', style: 'primary' }],
-            });
-            return;
-          }
-        }
-
-        const conflict = e instanceof ApiError && e.isConflict;
-        void showDialog({
-          title: conflict ? 'This stop is already closed' : 'Could not save the proof',
-          tone: conflict ? 'warn' : 'danger',
-          message: messageFor(e),
-          actions: conflict
-            ? [
-                {
-                  label: 'Back to job',
-                  style: 'primary',
-                  onPress: () => router.replace(`/task/${task.id}`),
-                },
-              ]
-            : undefined,
-        });
-      } finally {
-        // However this ended, the screen is no longer uploading it — so a later
-        // startProofSync may adopt it if it is somehow still unarmed.
-        if (stashedId) podOutbox.clearInFlight(stashedId);
-        setBusy(false);
+      /*
+       * If the entry is gone, say so rather than reassuring.
+       *
+       * It can be: the index can be lost to a truncated write, or cleared by a
+       * sign-out that raced this upload. Telling the driver their proof is saved
+       * when nothing holds it is the one lie this screen must never tell, so a
+       * failed arm falls through to the ordinary error — which keeps their photo
+       * and signature on screen to try again.
+       */
+      if (!(await podOutbox.arm(stashedId))) {
+        console.warn('[pod] stash vanished before it could be queued:', stashedId);
+        return false;
       }
+
+      /*
+       * Try again straight away, in the background.
+       *
+       * Giving up on a request is not the same as knowing it failed. A timeout
+       * means the server was never heard from — it may well have stored the proof
+       * and simply answered too slowly, which is exactly what happened in testing:
+       * the stop was delivered server-side while the driver was being told it
+       * would send later.
+       *
+       * Replaying the idempotency key settles it in one round trip. If the proof
+       * did land, the server returns it, the entry is removed, and the job stops
+       * claiming to be sending within a second or two instead of up to a minute.
+       * If we really are in a tunnel this fails like everything else and the
+       * backoff takes over, costing nothing.
+       *
+       * Not awaited: the driver is about to read a dialog and walk away, and
+       * should not wait on a request whose answer no longer changes what they do.
+       */
+      void proofSync.flush();
+
+      // Safe now: the bytes are in the outbox, so the cache copies are no longer
+      // the only ones.
+      if (signature) discardFile(signature.uri);
+      setSignature(null);
+
+      await showDialog({
+        title: 'Saved — will send when you have signal',
+        tone: 'warn',
+        icon: 'wifi-off',
+        message:
+          `${leg === 'PICKUP' ? 'Pickup' : 'Delivery'} proof for ${task.orderNo} is stored on your ` +
+          'phone and will upload by itself once you are back online. You can carry on with your run.',
+        actions: [{ label: 'Continue', style: 'primary' }],
+      });
+
+      router.replace(`/task/${task.id}`);
+      return true;
     },
-    [
-      paperwork,
-      stashProof,
-      keepQueued,
-      ready,
-      task,
-      photo,
-      signature,
-      busy,
-      capture,
-      leg,
-      signedByName,
-      counted,
-      note,
-      idempotencyKey,
-      router,
-    ],
+    [task, signature, leg, router],
   );
+
+  const send = useCallback(async () => {
+    if (!ready || !task || !photo || !signature || counted === null || busy) return;
+
+    setBusy(true);
+
+    /*
+     * On disk before a single byte goes over the network.
+     *
+     * Null means even the local write failed — no space, no filesystem — and
+     * there is nothing to fall back to, so the attempt proceeds anyway rather
+     * than refusing: an upload that works is still better than stopping here,
+     * and a failure after this point reports itself the way it always did.
+     */
+    const stashedId = await stashProof();
+    if (stashedId) podOutbox.markInFlight(stashedId);
+
+    try {
+      await capture.mutateAsync({
+        leg,
+        photo,
+        signature,
+        signedByName,
+        itemCount: counted,
+        note: note.trim() || undefined,
+        idempotencyKey,
+        /*
+         * Fifteen seconds, not the ninety a background upload gets.
+         *
+         * A dead zone does not refuse a connection, it swallows it — there is
+         * no response to fail on, so the request hangs until it times out. At
+         * the default that is a driver standing at a door for a minute and a
+         * half with a spinner, long enough to give up and kill the app, which
+         * is the one way the capture can still be lost.
+         *
+         * Abandoning a slow-but-working upload costs nothing in correctness —
+         * it goes to the queue and is retried with the full timeout, and the
+         * idempotency key makes that free even if the abandoned attempt did
+         * land. It costs something in HONESTY though, which is why this is no
+         * longer fifteen: at fifteen seconds a photo that was uploading
+         * perfectly well got abandoned, the driver was told it would send
+         * later, and the job sat showing "Sending" for a minute after it had
+         * already been delivered.
+         *
+         * Thirty is comfortably past a normal capture on a weak signal while
+         * still being a bounded wait at a customer's door.
+         */
+        timeoutMs: 30_000,
+      });
+
+      /*
+       * Sent, so the insurance copy comes straight back out.
+       *
+       * Leaving it would have the background sender upload the same stop
+       * again — harmless, because the idempotency key turns the replay into a
+       * no-op, but it would spend a driver's data on a photo the server
+       * already has.
+       */
+      if (stashedId) await podOutbox.remove(stashedId);
+
+      // The signature file has served its purpose the moment the server has it.
+      discardFile(signature.uri);
+      setSignature(null);
+
+      router.replace(`/task/${task.id}`);
+    } catch (e) {
+      /*
+       * No signal is not a failure — it is the normal condition of the places
+       * proof gets captured, and the one case where the driver must still be
+       * able to walk away from the stop.
+       *
+       * Deliberately narrow: ONLY a transport failure queues. Everything the
+       * server actually answered — a validation error, a conflict, a refusal —
+       * behaves exactly as it did before, because queuing those would hide a
+       * real problem behind a reassuring message and retry it forever.
+       */
+      /*
+       * One rule, shared with the sender.
+       *
+       * These used to disagree: this screen treated anything that was not a
+       * transport failure as permanent, so a 401 from a token that expired
+       * while the phone sat in a pocket — or a 503 during a deploy — deleted
+       * the on-disk copy at the door, while the sender would have retried both
+       * happily. Whether a failure is worth keeping is one question and it now
+       * has one answer.
+       */
+      if (stashedId && isRetryable(e)) {
+        const queued = await keepQueued(stashedId);
+        if (queued) return;
+      }
+
+      /*
+       * Permanent: the server looked at this and will say the same thing
+       * forever, so the stashed copy goes rather than being retried.
+       *
+       * The driver's photo and signature stay on screen, untouched, exactly as
+       * they did before any of this existed: a rejected count can be corrected
+       * and sent again without walking back to the door.
+       */
+      if (stashedId) await podOutbox.remove(stashedId);
+
+      /*
+       * A 409 here is usually paperwork, not a closed stop.
+       *
+       * The server refuses proof while a document that had to be signed at
+       * this stop is unsigned — which happens when the operator ticked the box
+       * after this screen loaded its list. Re-reading tells us which it was,
+       * and puts the newly-required document on screen so the driver can act
+       * on it rather than reading a message about a job being "already
+       * closed" that is still sitting in front of them.
+       */
+      if (e instanceof ApiError && e.isConflict) {
+        await paperwork.refresh();
+        if (paperwork.outstanding.length > 0) {
+          void showDialog({
+            title: 'Paperwork still to sign',
+            tone: 'warn',
+            icon: 'edit-3',
+            message: messageFor(e),
+            actions: [{ label: 'Got it', style: 'primary' }],
+          });
+          return;
+        }
+      }
+
+      const conflict = e instanceof ApiError && e.isConflict;
+      void showDialog({
+        title: conflict ? 'This stop is already closed' : 'Could not save the proof',
+        tone: conflict ? 'warn' : 'danger',
+        message: messageFor(e),
+        actions: conflict
+          ? [
+              {
+                label: 'Back to job',
+                style: 'primary',
+                onPress: () => router.replace(`/task/${task.id}`),
+              },
+            ]
+          : undefined,
+      });
+    } finally {
+      // However this ended, the screen is no longer uploading it — so a later
+      // startProofSync may adopt it if it is somehow still unarmed.
+      if (stashedId) podOutbox.clearInFlight(stashedId);
+      setBusy(false);
+    }
+  }, [
+    paperwork,
+    stashProof,
+    keepQueued,
+    ready,
+    task,
+    photo,
+    signature,
+    busy,
+    capture,
+    leg,
+    signedByName,
+    counted,
+    note,
+    idempotencyKey,
+    router,
+  ]);
 
   /**
    * The count is confirmed out loud even though it already matches.
@@ -675,9 +678,7 @@ export default function CompleteTaskScreen() {
         </View>
 
         <View style={styles.field}>
-          <Tiny style={styles.label}>
-            {leg === 'PICKUP' ? 'Handed over by' : 'Received by'}
-          </Tiny>
+          <Tiny style={styles.label}>{leg === 'PICKUP' ? 'Handed over by' : 'Received by'}</Tiny>
           <TextInput
             value={receivedBy}
             onChangeText={setTypedReceivedBy}
@@ -874,6 +875,16 @@ export default function CompleteTaskScreen() {
             })();
           }}
           onSign={(doc) => {
+            // The printed name goes onto the document next to the signature, so
+            // it has to be known before signing — not typed in afterwards.
+            if (!signedByName) {
+              void showDialog({
+                title: 'Who is signing?',
+                tone: 'warn',
+                message: `Enter the name of the person signing in "Received by" first. It is printed on the ${doc.label} next to their signature.`,
+              });
+              return;
+            }
             setSigningDoc(doc);
             setPadOpen(true);
           }}
@@ -900,11 +911,7 @@ export default function CompleteTaskScreen() {
       <View style={[styles.saveBar, { paddingBottom: insets.bottom + 12 }]}>
         <PrimaryButton
           label={
-            busy
-              ? 'Sending proof…'
-              : leg === 'PICKUP'
-                ? 'Complete Pickup'
-                : 'Complete Delivery'
+            busy ? 'Sending proof…' : leg === 'PICKUP' ? 'Complete Pickup' : 'Complete Delivery'
           }
           icon="check"
           disabled={!ready}
@@ -973,7 +980,12 @@ function Preview({
       <View style={styles.previewBar}>
         <Tiny style={styles.previewTitle}>{title}</Tiny>
         {onClear ? (
-          <Pressable accessibilityRole="button" accessibilityLabel={`Remove ${title}`} onPress={onClear} hitSlop={8}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Remove ${title}`}
+            onPress={onClear}
+            hitSlop={8}
+          >
             <Icon name="x" size={14} color={color.muted} />
           </Pressable>
         ) : null}
@@ -1071,8 +1083,7 @@ function CapturedProof({
               ) : null}
               {proof.itemCount !== null ? (
                 <Small style={styles.proofFact}>
-                  Items counted{' '}
-                  <Small style={styles.proofFactValue}>{proof.itemCount}</Small>
+                  Items counted <Small style={styles.proofFactValue}>{proof.itemCount}</Small>
                 </Small>
               ) : null}
             </View>
@@ -1081,7 +1092,11 @@ function CapturedProof({
           {proof.photo.url ? (
             <View style={styles.proofBlock}>
               <Tiny style={styles.label}>Photo</Tiny>
-              <Image source={{ uri: proof.photo.url }} style={styles.proofImage} resizeMode="cover" />
+              <Image
+                source={{ uri: proof.photo.url }}
+                style={styles.proofImage}
+                resizeMode="cover"
+              />
               <Mono style={styles.proofMeta}>
                 {proof.photo.mime} · {formatBytes(proof.photo.bytes)}
               </Mono>
@@ -1114,7 +1129,13 @@ function CapturedProof({
 }
 
 const styles = StyleSheet.create({
-  waiting: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, paddingHorizontal: 28 },
+  waiting: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 28,
+  },
   waitingTitle: { fontSize: 17, fontFamily: font.bold, textAlign: 'center' },
   waitingText: { textAlign: 'center', lineHeight: 19, marginBottom: 6 },
   screen: { flex: 1, backgroundColor: color.bgCanvas },
@@ -1162,7 +1183,6 @@ const styles = StyleSheet.create({
   mismatchBlock: { gap: 10 },
   mismatch: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
   mismatchText: { flex: 1, fontSize: 11, color: color.dangerText, lineHeight: 15 },
-
 
   captureRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingTop: 16 },
 

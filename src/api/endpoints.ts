@@ -24,7 +24,7 @@ import type {
 } from './types';
 
 /**
- * Every driver-reachable route on the Innovo Xpress API, and nothing else.
+ * Every driver-reachable route on the InnovoXpress API, and nothing else.
  *
  * The console's endpoints (`GET /consignments`, `/reference`, `/map`, `/chat`)
  * are operator+ and answer 403 to a driver token, so they are deliberately
@@ -42,8 +42,12 @@ export const getMe = (): Promise<Me> =>
     ? demoApi.getMe()
     : // The zone sits BESIDE `user` in the response, not inside it, so carry it over.
       api
-        .get<{ user: Me; timeZone?: string | null }>('/api/auth/me')
-        .then((r) => ({ ...r.user, timeZone: r.timeZone ?? r.user.timeZone ?? null }));
+        .get<{ user: Me; timeZone?: string | null; arrivalRadiusM?: number | null }>('/api/auth/me')
+        .then((r) => ({
+          ...r.user,
+          timeZone: r.timeZone ?? r.user.timeZone ?? null,
+          arrivalRadiusM: r.arrivalRadiusM ?? r.user.arrivalRadiusM ?? null,
+        }));
 
 /**
  * The run in front of me — everything not yet delivered.
@@ -140,11 +144,15 @@ export const signDocument = async (
   kind: OrderDocumentKind,
   leg: PodLeg,
   signature: UploadFile,
+  /** Printed on the document beside the signature. Optional for queue entries written by older builds. */
+  signerName?: string | null,
 ): Promise<StopDocuments> => {
   if (env.demo) return demoApi.signDocument(id, kind, leg);
 
   const form = new FormData();
   form.append('signature', await toFilePart(signature));
+  const name = signerName?.trim();
+  if (name) form.append('signerName', name);
 
   return api.upload<StopDocuments>(
     `/api/consignments/${id}/documents/${DOCUMENT_SLUG[kind]}/sign/${leg.toLowerCase()}`,
@@ -260,11 +268,10 @@ export async function captureProof({
   form.append('itemCount', String(itemCount));
   if (note) form.append('note', note);
 
-  return api.upload<{ proof: Proof[] }>(
-    `/api/consignments/${id}/pod/${leg.toLowerCase()}`,
-    form,
-    { headers: { 'Idempotency-Key': idempotencyKey }, ...(timeoutMs ? { timeoutMs } : {}) },
-  );
+  return api.upload<{ proof: Proof[] }>(`/api/consignments/${id}/pod/${leg.toLowerCase()}`, form, {
+    headers: { 'Idempotency-Key': idempotencyKey },
+    ...(timeoutMs ? { timeoutMs } : {}),
+  });
 }
 
 /** Clock on or off. Off-shift drivers cannot be given work — a 409 on the console side. */
@@ -338,10 +345,7 @@ export const sendMessage = (
  * The caption is optional because a file on its own is a valid message; a CHECK
  * constraint requires text, a file, or both.
  */
-export const sendAttachment = (
-  conversationId: string,
-  form: FormData,
-): Promise<ChatMessage> =>
+export const sendAttachment = (conversationId: string, form: FormData): Promise<ChatMessage> =>
   api.upload<ChatMessage>(`/api/chat/conversations/${conversationId}/attachments`, form);
 
 /** Minted fresh per call and short-lived, so it cannot be cached. */
@@ -395,6 +399,4 @@ export const removeAvatar = (): Promise<void> =>
  * phone. `null` clears, which is what sign-out sends.
  */
 export const setPushToken = (pushToken: string | null): Promise<void> =>
-  env.demo
-    ? Promise.resolve()
-    : api.post<void>('/api/auth/push-token', { pushToken });
+  env.demo ? Promise.resolve() : api.post<void>('/api/auth/push-token', { pushToken });

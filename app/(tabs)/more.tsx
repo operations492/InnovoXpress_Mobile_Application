@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Linking,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -19,7 +20,7 @@ import { SecondaryButton } from '@/components/Button';
 import { Icon } from '@/components/Icon';
 import { ShiftStatus } from '@/components/ShiftStatus';
 import { messageFor } from '@/components/States';
-import { Body, Display, Mono, SectionLabel, Small, Tiny } from '@/components/Text';
+import { Body, Display, SectionLabel, Small, Tiny } from '@/components/Text';
 import * as buffer from '@/features/location/buffer';
 import * as tracking from '@/features/location/tracking';
 import * as podOutbox from '@/features/pod/outbox';
@@ -27,8 +28,9 @@ import * as proofSync from '@/features/pod/sync';
 import { pickProfilePhoto, takeProfilePhoto } from '@/features/profile/photo';
 import { useMe, useRemoveAvatar, useSetAvatar } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
-import { formatStamp } from '@/lib/format';
+
 import { callNumber, sendEmail } from '@/lib/navigate';
+import { formatPhone } from '@/lib/phone';
 import { useAuth } from '@/state/AuthProvider';
 import { useShift } from '@/state/ShiftProvider';
 import { color, font } from '@/theme/tokens';
@@ -110,9 +112,7 @@ export default function MoreScreen() {
      * permanently discard a stop's evidence — and a driver who has been offline
      * all afternoon has no way to know that from "you will need your password".
      */
-    const shiftLine = onShift
-      ? 'This ends your shift and stops sharing your position. '
-      : '';
+    const shiftLine = onShift ? 'This ends your shift and stops sharing your position. ' : '';
 
     const proofLine =
       pendingProofs > 0
@@ -155,7 +155,15 @@ export default function MoreScreen() {
       actions: [
         { label: 'Take a photo', style: 'primary', value: 'camera' },
         { label: 'Choose from library', value: 'library' },
-        ...(me.avatarUrl ? [{ label: 'Remove photo', style: 'danger' as const, value: 'remove' }] : []),
+        ...(me.avatarUrl
+          ? [
+              {
+                label: 'Remove photo',
+                style: 'danger' as const,
+                value: 'remove',
+              },
+            ]
+          : []),
         { label: 'Cancel', style: 'cancel' as const, value: 'cancel' },
       ],
     });
@@ -169,8 +177,7 @@ export default function MoreScreen() {
         return;
       }
 
-      const photo =
-        choice === 'camera' ? await takeProfilePhoto() : await pickProfilePhoto();
+      const photo = choice === 'camera' ? await takeProfilePhoto() : await pickProfilePhoto();
       // Null means they backed out of the picker or refused the permission —
       // the permission case has already explained itself in its own dialog.
       if (!photo) return;
@@ -205,8 +212,9 @@ export default function MoreScreen() {
         />
       }
     >
-      <View style={styles.profile}>
-        {/*
+      <View>
+        <View style={styles.profile}>
+          {/*
           The photo is the control, not a button beside it. Tapping your own
           picture to change it is the gesture every phone already teaches, and it
           keeps the one affordance on the one thing it affects.
@@ -214,160 +222,173 @@ export default function MoreScreen() {
           The camera badge is what says so — without it this reads as decoration,
           and a tap target nobody knows is tappable may as well not exist.
         */}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            me?.avatarUrl ? 'Change your profile picture' : 'Add a profile picture'
-          }
-          onPress={choosePhoto}
-          disabled={!me || photoBusy}
-          style={({ pressed }) => [styles.avatarTap, pressed ? styles.avatarPressed : null]}
-        >
-          <Avatar uri={me?.avatarUrl} name={me?.name} size={58} />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              me?.avatarUrl ? 'Change your profile picture' : 'Add a profile picture'
+            }
+            onPress={choosePhoto}
+            disabled={!me || photoBusy}
+            style={({ pressed }) => [styles.avatarTap, pressed ? styles.avatarPressed : null]}
+          >
+            <Avatar uri={me?.avatarUrl} name={me?.name} size={58} />
 
-          <View style={styles.avatarBadge}>
-            {photoBusy ? (
-              <ActivityIndicator size="small" color={color.onPrimary} />
-            ) : (
-              <Icon name="camera" size={12} color={color.onPrimary} />
-            )}
-          </View>
-        </Pressable>
-        <View style={styles.profileText}>
-          <Display style={styles.name} numberOfLines={1}>
-            {me?.name ?? 'Loading…'}
-          </Display>
-          <Small numberOfLines={1}>{me?.email ?? ''}</Small>
-          <View style={styles.badges}>
-            <Chip label={me?.role ?? 'driver'} tone="primary" />
-            {driver?.code ? <Chip label={driver.code} tone="mono" /> : null}
-            {me && !me.active ? <Chip label="Deactivated" tone="danger" /> : null}
+            <View style={styles.avatarBadge}>
+              {photoBusy ? (
+                <ActivityIndicator size="small" color={color.onPrimary} />
+              ) : (
+                <Icon name="camera" size={12} color={color.onPrimary} />
+              )}
+            </View>
+          </Pressable>
+          <View style={styles.profileText}>
+            <Display style={styles.name} numberOfLines={1}>
+              {me?.name ?? 'Loading…'}
+            </Display>
+            <Small numberOfLines={1} style={styles.email}>
+              {me?.email ?? ''}
+            </Small>
+            {driver?.code || (me && !me.active) ? (
+              <View style={styles.badges}>
+                {driver?.code ? <Chip label={driver.code} tone="mono" /> : null}
+                {me && !me.active ? <Chip label="Deactivated" tone="danger" /> : null}
+              </View>
+            ) : null}
           </View>
         </View>
       </View>
 
-      <SectionLabel style={styles.sectionLabel}>Shift</SectionLabel>
-      <Card style={styles.card}>
-        <View style={styles.shiftRow}>
-          <View style={styles.shiftText}>
-            <Body style={styles.shiftTitle}>
-              {onShift ? 'You are on shift' : 'Starting your shift'}
-            </Body>
-            <Tiny style={styles.shiftSub}>
-              {onShift
-                ? isTracking
-                  ? 'Your shift runs while the app is open. Dispatch can see your position and assign you work. Sign out to end it.'
-                  : 'Marked on shift, but this phone is not reporting a position. Check location permissions.'
-                : 'Your shift starts automatically. Waiting for dispatch to confirm — this needs a connection.'}
-            </Tiny>
+      <View>
+        <SectionLabel style={styles.sectionLabel}>Shift</SectionLabel>
+        <Card style={styles.card}>
+          <View style={styles.shiftRow}>
+            <View style={styles.shiftText}>
+              <Body style={styles.shiftTitle}>
+                {onShift ? 'You are on shift' : 'Starting your shift'}
+              </Body>
+              <Tiny style={styles.shiftSub}>
+                {onShift
+                  ? isTracking
+                    ? 'Dispatch can see your location and send you work. Signing out ends your shift.'
+                    : 'Your location is not being shared. Allow location for this app in Settings.'
+                  : 'Your shift starts automatically once dispatch is reachable.'}
+              </Tiny>
+            </View>
+            <ShiftStatus />
           </View>
-          <ShiftStatus />
-        </View>
-      </Card>
+        </Card>
 
-      <SectionLabel style={styles.sectionLabel}>Position reporting</SectionLabel>
-      <Card style={styles.card}>
-        <DetailRow
-          icon={isTracking ? 'navigation' : 'navigation-2'}
-          label="Status"
-          value={isTracking ? 'Reporting' : 'Not reporting'}
-          accent={isTracking}
-        />
-        <DetailRow
-          icon="upload-cloud"
-          label="Waiting to send"
-          value={queued === 0 ? 'Nothing queued' : `${queued} fix${queued === 1 ? '' : 'es'}`}
-          sub={
-            queued === 0
-              ? 'Everything captured has reached dispatch.'
-              : 'Saved on this phone until the signal comes back. Tap to try now.'
-          }
-          onPress={queued === 0 || flushing ? undefined : () => void flushNow()}
-        />
         {/*
-          Only when there is something to say.
-
-          A permanent "0 proofs queued" row would be noise on every other day of
-          a driver's working life — unlike the GPS queue above, which is a
-          standing diagnostic for a thing that runs constantly. Proof waiting to
-          send is an exception, and it should look like one.
+          Only when something is stuck. Every other day these would be noise;
+          when they appear they are the one thing on the screen that matters.
         */}
-        {pendingProofs > 0 ? (
-          <DetailRow
-            icon="file-text"
-            label="Proof waiting to send"
-            value={`${pendingProofs} stop${pendingProofs === 1 ? '' : 's'}`}
-            sub="Captured with no signal. Saved on this phone and sent automatically. Tap to try now."
-            onPress={flushingProofs ? undefined : () => void flushProofs()}
-            accent
-          />
+        {queued > 0 || pendingProofs > 0 || (onShift && !isTracking) || (me && !driver) ? (
+          <>
+            <SectionLabel style={styles.sectionLabel}>Needs attention</SectionLabel>
+            <Card style={styles.card}>
+              {me && !driver ? (
+                <DetailRow
+                  icon="alert-triangle"
+                  label="Account not linked"
+                  value="No jobs can be sent to you"
+                  sub="This login is not attached to a driver. Ask dispatch to link it."
+                  last={queued === 0 && pendingProofs === 0 && !(onShift && !isTracking)}
+                />
+              ) : null}
+              {onShift && !isTracking ? (
+                <DetailRow
+                  icon="map-pin"
+                  label="Location"
+                  value="Not being shared"
+                  sub="Tap to open Settings and allow location for this app."
+                  onPress={() => void Linking.openSettings()}
+                  accent
+                  last={queued === 0 && pendingProofs === 0}
+                />
+              ) : null}
+              {pendingProofs > 0 ? (
+                <DetailRow
+                  icon="file-text"
+                  label="Proof waiting to send"
+                  value={`${pendingProofs} stop${pendingProofs === 1 ? '' : 's'}`}
+                  sub="Saved on this phone and sent automatically when you have signal. Tap to try now."
+                  onPress={flushingProofs ? undefined : () => void flushProofs()}
+                  accent
+                  last={queued === 0}
+                />
+              ) : null}
+              {queued > 0 ? (
+                <DetailRow
+                  icon="upload-cloud"
+                  label="Location updates waiting"
+                  value={`${queued} saved on this phone`}
+                  sub="They will send when the signal comes back. Tap to try now."
+                  onPress={flushing ? undefined : () => void flushNow()}
+                  last
+                />
+              ) : null}
+            </Card>
+          </>
         ) : null}
-        <DetailRow
-          icon="clock"
-          label="Reporting every"
-          value={`${Math.round(env.locationIntervalMs / 1000)} seconds`}
-          sub={
-            isTracking
-              ? 'Shared for as long as you are signed in. Sign out to stop it.'
-              : 'Not reporting. Check that location is allowed for this app.'
-          }
-          last
-        />
-      </Card>
 
-      {env.dispatchPhone || env.dispatchEmail ? (
-        <>
-          <SectionLabel style={styles.sectionLabel}>Contact dispatch</SectionLabel>
-          <Card style={styles.card}>
-            {env.dispatchPhone ? (
-              <DetailRow
-                icon="phone"
-                label="Call"
-                value={env.dispatchPhone}
-                onPress={() => callNumber(env.dispatchPhone, 'dispatch')}
-                last={!env.dispatchEmail}
-              />
-            ) : null}
-            {env.dispatchEmail ? (
-              <DetailRow
-                icon="mail"
-                label="Email"
-                value={env.dispatchEmail}
-                onPress={() => sendEmail(env.dispatchEmail, 'Innovo Xpress driver')}
-                last
-              />
-            ) : null}
-          </Card>
-        </>
-      ) : null}
+        {env.dispatchPhone || env.dispatchEmail ? (
+          <>
+            <SectionLabel style={styles.sectionLabel}>Contact dispatch</SectionLabel>
+            <Card style={styles.card}>
+              {env.dispatchPhone ? (
+                <DetailRow
+                  icon="phone"
+                  label="Call"
+                  value={formatPhone(env.dispatchPhone)}
+                  onPress={() => callNumber(env.dispatchPhone, 'dispatch')}
+                  last={!env.dispatchEmail}
+                />
+              ) : null}
+              {env.dispatchEmail ? (
+                <DetailRow
+                  icon="mail"
+                  label="Email"
+                  value={env.dispatchEmail}
+                  onPress={() => sendEmail(env.dispatchEmail, 'InnovoXpress driver')}
+                  last
+                />
+              ) : null}
+            </Card>
+          </>
+        ) : null}
 
-      <SectionLabel style={styles.sectionLabel}>Account</SectionLabel>
-      <Card style={styles.card}>
-        {driver ? (
-          <DetailRow icon="truck" label="Driver record" value={driver.name} mono={false} />
-        ) : (
+        <SectionLabel style={styles.sectionLabel}>App</SectionLabel>
+        <Card style={styles.card}>
           <DetailRow
-            icon="alert-triangle"
-            label="Driver record"
-            value="Not linked"
-            sub="This login is not attached to a driver on the roster, so no work will appear. Ask an admin to link it."
+            icon="settings"
+            label="Permissions"
+            value="Location, camera & notifications"
+            onPress={() => void Linking.openSettings()}
           />
-        )}
-        <DetailRow icon="server" label="API" value={env.apiUrl} mono last />
-      </Card>
+          <DetailRow
+            icon="globe"
+            label="Website"
+            value="innovoxpress.com"
+            onPress={() => void Linking.openURL(WEBSITE).catch(() => undefined)}
+            last
+          />
+        </Card>
 
-      <View style={styles.actions}>
-        <SecondaryButton label="Sign out" icon="log-out" tone="danger" onPress={confirmSignOut} />
+        <View style={styles.actions}>
+          <SecondaryButton label="Sign out" icon="log-out" tone="danger" onPress={confirmSignOut} />
+        </View>
+
+        <View style={styles.footer}>
+          <Tiny style={styles.version}>
+            InnovoXpress Driver · version {Constants.expoConfig?.version ?? '1.0.0'}
+          </Tiny>
+        </View>
       </View>
-
-      <Mono style={styles.version}>
-        Innovo Xpress Driver {Constants.expoConfig?.version ?? '1.0.0'}
-        {'  ·  '}
-        {formatStamp(new Date().toISOString())}
-      </Mono>
     </ScrollView>
   );
 }
+
+const WEBSITE = 'https://www.innovoxpress.com';
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
@@ -380,6 +401,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     paddingBottom: 8,
   },
+  email: { color: color.muted },
+
+  footer: { alignItems: 'center', marginTop: 22 },
   // `overflow: 'visible'` is the default, and load-bearing — the badge hangs off
   // the bottom-right corner and would be clipped without it.
   avatarTap: { position: 'relative' },
@@ -418,11 +442,5 @@ const styles = StyleSheet.create({
   shiftSub: { lineHeight: 16, color: color.muted },
 
   actions: { marginTop: 22, gap: 10 },
-  version: {
-    marginTop: 18,
-    textAlign: 'center',
-    fontFamily: font.mono,
-    fontSize: 11,
-    color: color.faint,
-  },
+  version: { color: color.faint, fontSize: 11 },
 });

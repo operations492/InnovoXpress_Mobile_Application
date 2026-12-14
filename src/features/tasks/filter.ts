@@ -102,11 +102,10 @@ export function matchesTokens(task: DriverTask, tokens: string[]): boolean {
 /**
  * Deadline filtering.
  *
- * `today` means "has to be done by tonight", so it INCLUDES work already
- * overdue — a job that was due yesterday is still due today, and hiding it
- * behind a second chip is how it gets forgotten. `overdue` is therefore a
- * subset, offered separately because "what have I already missed" is a question
- * a driver asks on its own.
+ * `today` is exactly that: the deadline falls on today's date in the business's
+ * zone (Toronto). It used to include everything already late as well, which
+ * filled "Due today" with jobs from last week and read as a broken filter.
+ * Late work has its own option, `overdue`, so the two answer separate questions.
  *
  * A row with an unparseable deadline matches neither. It cannot be shown to
  * satisfy a deadline question, and silently including it would put a job with
@@ -124,8 +123,8 @@ export function matchesDue(task: DriverTask, due: DueFilter, now: number): boole
 
   if (due === 'overdue') return deadline < now;
   // "Today" is the business's day (Toronto), not the phone's — compared as
-  // calendar days in that zone, so anything due on or before today matches.
-  return dayKey(task.deliverBefore) <= todayKey(now);
+  // calendar days in that zone.
+  return dayKey(task.deliverBefore) === todayKey(now);
 }
 
 /** True when anything is narrowing the list — drives the "clear" affordance. */

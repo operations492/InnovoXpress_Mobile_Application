@@ -2,6 +2,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 
 import { env } from '@/lib/env';
 import { callNumber } from '@/lib/navigate';
+import { formatPhone } from '@/lib/phone';
 import { color, font, radius } from '@/theme/tokens';
 import { Icon } from './Icon';
 import { Small, Tiny } from './Text';
@@ -40,7 +41,7 @@ export function CallDispatchButton({ compact = false }: { compact?: boolean }) {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Call dispatch on ${phone}`}
+      accessibilityLabel={`Call dispatch on ${formatPhone(phone)}`}
       onPress={() => callNumber(phone, 'dispatch')}
       style={({ pressed }) => [
         styles.call,
@@ -90,7 +91,7 @@ export function DispatchContact({ reason }: { reason?: string }) {
 
       <CallDispatchButton />
 
-      <Tiny style={styles.number}>{phone}</Tiny>
+      <Tiny style={styles.number}>{formatPhone(phone)}</Tiny>
     </View>
   );
 }
@@ -133,4 +134,5 @@ const styles = StyleSheet.create({
 
   pressed: { opacity: 0.8 },
 
-  number: { fontFamily: font.mono, fontSize: 11, color: color.muted, textAlign: 'center' },});
+  number: { fontFamily: font.mono, fontSize: 11, color: color.muted, textAlign: 'center' },
+});

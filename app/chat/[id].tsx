@@ -268,7 +268,7 @@ export default function ChatThreadScreen() {
         title: 'The camera is switched off',
         tone: 'warn',
         icon: 'lock',
-        message: 'Innovo Xpress needs camera access to take a photo for dispatch.',
+        message: 'InnovoXpress needs camera access to take a photo for dispatch.',
       });
       return;
     }
@@ -282,7 +282,7 @@ export default function ChatThreadScreen() {
         title: 'Photos are switched off',
         tone: 'warn',
         icon: 'lock',
-        message: 'Innovo Xpress needs access to your photos to send one to dispatch.',
+        message: 'InnovoXpress needs access to your photos to send one to dispatch.',
       });
       return;
     }

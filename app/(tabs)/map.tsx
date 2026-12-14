@@ -20,6 +20,7 @@ import { isPickupDone, STATUS_LABELS } from '@/features/tasks/statusFlow';
 import { keys, useMyTasks } from '@/features/tasks/queries';
 import { useNow } from '@/lib/clock';
 import { formatWindow } from '@/lib/format';
+import { topBar } from '@/theme/bars';
 import { color, font, radius, shadow } from '@/theme/tokens';
 
 /**
@@ -184,8 +185,8 @@ export default function MapScreen() {
   }, [stops]);
 
   const header = (
-    <View style={[styles.head, { paddingTop: insets.top + 8 }]}>
-      <Display style={styles.title}>My run</Display>
+    <View style={[topBar.bar, styles.head, { paddingTop: insets.top + 8 }]}>
+      <Display style={topBar.title}>My run</Display>
       {/*
         Counted in the two words that mean something on arrival, rather than "5
         stops with map pins" — which tells a driver nothing they can act on.
@@ -303,7 +304,11 @@ export default function MapScreen() {
               width={cardWidth}
               onLocate={() =>
                 mapRef.current?.animateToRegion(
-                  { ...stop.coordinate, latitudeDelta: 0.01, longitudeDelta: 0.01 },
+                  {
+                    ...stop.coordinate,
+                    latitudeDelta: 0.01,
+                    longitudeDelta: 0.01,
+                  },
                   350,
                 )
               }
@@ -389,11 +394,7 @@ function StopCard({
         </Tiny>
 
         <View style={styles.cardFoot}>
-          <Icon
-            name="clock"
-            size={12}
-            color={stop.late ? color.warn : color.muted}
-          />
+          <Icon name="clock" size={12} color={stop.late ? color.warn : color.muted} />
           <Tiny style={[styles.cardWindow, stop.late ? styles.cardLate : null]} numberOfLines={1}>
             {stop.late ? 'Late · ' : ''}
             {stop.window}
@@ -417,20 +418,17 @@ function StopCard({
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
-  head: {
-    paddingHorizontal: 18,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
-    gap: 8,
-  },
-  title: { fontSize: 20 },
+  head: { gap: 8 },
 
   // `flexWrap` is the whole responsiveness story here: three chips fit a modern
   // phone, wrap to a second line on a small one or with the OS text size raised,
   // and never push the row past the edge.
-  legend: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 7 },
+  legend: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -455,11 +453,21 @@ const styles = StyleSheet.create({
     // circle — the glyph inside is capped to match.
     flexShrink: 0,
   },
-  chipPinText: { color: color.onPrimary, fontFamily: font.extrabold, fontSize: 10, lineHeight: 12 },
+  chipPinText: {
+    color: color.onPrimary,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    lineHeight: 12,
+  },
   chipText: { fontSize: 12, fontFamily: font.bold, flexShrink: 1 },
 
   lateChip: { backgroundColor: color.warnSoft, paddingLeft: 9 },
-  lateChipText: { color: color.warn, fontFamily: font.bold, fontSize: 12, flexShrink: 1 },
+  lateChipText: {
+    color: color.warn,
+    fontFamily: font.bold,
+    fontSize: 12,
+    flexShrink: 1,
+  },
 
   map: { flex: 1 },
 
@@ -495,7 +503,12 @@ const styles = StyleSheet.create({
   },
   cardBody: { padding: 12, gap: 2 },
   cardPressed: { backgroundColor: color.surfaceSoft },
-  cardHead: { flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 3 },
+  cardHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginBottom: 3,
+  },
   cardPin: {
     width: 20,
     height: 20,
@@ -504,12 +517,32 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cardPinText: { color: color.onPrimary, fontFamily: font.extrabold, fontSize: 10, lineHeight: 12 },
-  cardVerb: { flex: 1, fontFamily: font.extrabold, fontSize: 10, letterSpacing: 0.6 },
+  cardPinText: {
+    color: color.onPrimary,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    lineHeight: 12,
+  },
+  cardVerb: {
+    flex: 1,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    letterSpacing: 0.6,
+  },
   cardName: { fontFamily: font.semibold, fontSize: 14.5, color: color.ink },
   cardLine: { fontSize: 11.5, color: color.muted },
-  cardFoot: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 5 },
-  cardWindow: { flex: 1, fontFamily: font.mono, fontSize: 10.5, color: color.muted },
+  cardFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 5,
+  },
+  cardWindow: {
+    flex: 1,
+    fontFamily: font.mono,
+    fontSize: 10.5,
+    color: color.muted,
+  },
   cardLate: { color: color.warn, fontFamily: font.monoBold },
 
   locate: {

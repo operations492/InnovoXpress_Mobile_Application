@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { Slot, SplashScreen, useRouter, useSegments } from 'expo-router';
+import {
+  DefaultTheme,
+  Slot,
+  SplashScreen,
+  ThemeProvider,
+  useRouter,
+  useSegments,
+} from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
   SafeAreaInsetsContext,
@@ -11,6 +18,7 @@ import {
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useFonts } from 'expo-font';
+import * as SplashScreenNative from 'expo-splash-screen';
 import {
   PlusJakartaSans_400Regular,
   PlusJakartaSans_500Medium,
@@ -42,6 +50,8 @@ import { color } from '@/theme/tokens';
 import '@/features/location/tracking';
 
 void SplashScreen.preventAutoHideAsync();
+// Android fades the splash out by default; this gives iOS the same exit.
+SplashScreenNative.setOptions({ fade: true, duration: 300 });
 
 /** Longest the native splash may stay up while the stored session is read. */
 const SPLASH_MAX_MS = 4000;
@@ -114,7 +124,9 @@ export default function RootLayout() {
    * never mistaken for a hang.
    */
   useEffect(() => {
-    const failsafe = setTimeout(() => void SplashScreen.hideAsync(), SPLASH_MAX_MS);
+    const failsafe = setTimeout(() => {
+      void SplashScreen.hideAsync();
+    }, SPLASH_MAX_MS);
     return () => clearTimeout(failsafe);
   }, []);
 
@@ -142,6 +154,7 @@ export default function RootLayout() {
       <SafeAreaProvider>
         <QueryClientProvider client={queryClient}>
           <AuthProvider>
+            <SplashReady />
             {/*
               The gate sits ABOVE ShiftProvider deliberately. ShiftProvider starts
               the location service as soon as a session exists, and its effect
@@ -156,7 +169,9 @@ export default function RootLayout() {
               <ShiftProvider>
                 <StatusBar style="dark" />
                 <PushNotifications />
-                <AuthGate />
+                <ThemeProvider value={NAV_THEME}>
+                  <AuthGate />
+                </ThemeProvider>
               </ShiftProvider>
             </LocationGuard>
           </AuthProvider>
@@ -197,11 +212,6 @@ function AuthGate() {
     else if (session && onSignIn) router.replace('/');
   }, [session, initialising, segments, router]);
 
-  // Lower the splash the moment there is a real screen behind it.
-  useEffect(() => {
-    if (!initialising) void SplashScreen.hideAsync();
-  }, [initialising]);
-
   // Only visible if the session read outlasts SPLASH_MAX_MS; same canvas colour
   // as the splash, so the hand-over does not flash.
   if (initialising) {
@@ -216,6 +226,32 @@ function AuthGate() {
 }
 
 /**
+ * Lowers the native splash once the stored session has been read — the first
+ * moment there is a real screen behind it. There is deliberately no JS copy of
+ * the splash: two of them never line up exactly, and the logo visibly jumps.
+ *
+ * Outside the location gate on purpose: a signed-in driver who has not granted
+ * location sees the gate's own screen, and the splash must not wait on that.
+ */
+function SplashReady() {
+  const { initialising } = useAuth();
+  useEffect(() => {
+    if (!initialising) void SplashScreen.hideAsync();
+  }, [initialising]);
+  return null;
+}
+
+/** Navigation's own background — what shows around the floating tab bar. */
+const NAV_THEME = {
+  ...DefaultTheme,
+  colors: {
+    ...DefaultTheme.colors,
+    background: color.bgCanvas,
+    card: color.bgCanvas,
+  },
+};
+
+/**
  * Location is demanded only once there is somebody to demand it of.
  *
  * Blocking the login screen too would be a dead end: a driver cannot grant a
@@ -226,9 +262,7 @@ function AuthGate() {
 function LocationGuard({ children }: { children: ReactNode }) {
   const { session } = useAuth();
 
-  return (
-    <LocationGate enabled={Boolean(session) && !env.demo}>{children}</LocationGate>
-  );
+  return <LocationGate enabled={Boolean(session) && !env.demo}>{children}</LocationGate>;
 }
 
 /**

@@ -76,6 +76,8 @@ export interface PendingDocSignature {
   /** Server-supplied wording, kept so the queue can name it without a fetch. */
   label: string;
   signature: StoredFile;
+  /** Printed beside the signature. Absent on entries queued by older builds. */
+  signerName?: string | null;
   queuedAt: string;
   armed: boolean;
   attempts: number;
@@ -261,6 +263,7 @@ export function enqueueDocSignature(input: {
   document: OrderDocumentKind;
   label: string;
   signature: UploadFile;
+  signerName?: string | null;
 }): Promise<string> {
   return exclusive(async () => {
     const dir = outboxDir();
@@ -285,6 +288,7 @@ export function enqueueDocSignature(input: {
       document: input.document,
       label: input.label,
       signature: { file: filename, name: input.signature.name, type: input.signature.type },
+      signerName: input.signerName ?? null,
       queuedAt: new Date().toISOString(),
       armed: true,
       attempts: 0,
@@ -311,8 +315,7 @@ export function enqueue(input: QueueProofInput): Promise<string> {
      * inside one tick both get through — this is the backstop for that.
      */
     const stamp =
-      `${input.consignmentId}-${input.leg}-${Date.now()}-` +
-      Math.random().toString(36).slice(2, 8);
+      `${input.consignmentId}-${input.leg}-${Date.now()}-` + Math.random().toString(36).slice(2, 8);
 
     const store = async (source: UploadFile, kind: string): Promise<StoredFile> => {
       // The extension matters: the server reads the filename's type as well as
@@ -534,9 +537,7 @@ export function sweepOrphanFiles(): Promise<number> {
     const dir = outboxDir();
     if (!dir.exists) return 0;
 
-    const referenced = new Set(
-      (await readAll()).flatMap((e) => filesOf(e).map((f) => f.file)),
-    );
+    const referenced = new Set((await readAll()).flatMap((e) => filesOf(e).map((f) => f.file)));
 
     let removed = 0;
     for (const item of dir.list()) {
@@ -556,9 +557,7 @@ export function sweepOrphanFiles(): Promise<number> {
 export function recordAttempt(id: string): Promise<void> {
   return exclusive(async () => {
     const all = await readAll();
-    await writeAll(
-      all.map((e) => (e.id === id ? { ...e, attempts: (e.attempts ?? 0) + 1 } : e)),
-    );
+    await writeAll(all.map((e) => (e.id === id ? { ...e, attempts: (e.attempts ?? 0) + 1 } : e)));
   });
 }
 

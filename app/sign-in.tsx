@@ -98,7 +98,7 @@ export default function SignInScreen() {
           style={styles.logo}
           resizeMode="contain"
           accessibilityRole="image"
-          accessibilityLabel="Innovo Xpress"
+          accessibilityLabel="InnovoXpress"
         />
 
         {/* The logo already says the company name, so the heading says what this screen is. */}
