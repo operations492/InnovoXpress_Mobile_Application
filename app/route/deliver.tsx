@@ -334,7 +334,7 @@ export default function DeliverScanScreen() {
         <Small style={styles.centerText}>
           {delivered
             ? `${stop.orderNo} has already been delivered.`
-            : `Start your deliveries from the Route section before scanning ${stop.orderNo}.`}
+            : `Start your deliveries from the Route tab before scanning ${stop.orderNo}.`}
         </Small>
         <PrimaryButton
           label={delivered ? 'Open the job' : 'Back'}
@@ -344,7 +344,7 @@ export default function DeliverScanScreen() {
               ? router.replace(`/task/${stop.consignmentId}`)
               : router.canGoBack()
                 ? router.back()
-                : router.replace('/')
+                : router.replace('/routes')
           }
         />
       </View>,

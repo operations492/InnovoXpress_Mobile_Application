@@ -28,7 +28,7 @@ import { callNumber, openNavigation } from '@/lib/navigate';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
- * The bottom half of the Tasks screen: the planned route dispatch has sent.
+ * The body of the Route tab: the planned route dispatch has sent.
  *
  * A route is a PLAN. Nothing here blocks anything — the sequence is a
  * suggestion, every stop still opens its own job screen, and the server's
@@ -36,8 +36,8 @@ import { color, font, radius } from '@/theme/tokens';
  * the bulk steps (start, arrive, leave the pickup) for the shared pickup, and
  * the one stop the driver should be looking at next.
  *
- * Self-contained: it reads the same `['route', 'me']` query the Tasks screen
- * reads, so react-query serves both from one request.
+ * Self-contained: it reads the same `['route', 'me']` query the Route and Tasks
+ * tabs read, so react-query serves all of them from one request.
  */
 
 /** Statuses at which the goods are already in the van, or past it. */

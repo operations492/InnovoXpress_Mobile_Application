@@ -8,7 +8,7 @@ import { keys as chatKeys } from '@/features/chat/queries';
 import { keys } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
 import { useAuth } from '@/state/AuthProvider';
-import { ensureChannels, register, type PushData } from './push';
+import { ensureChannels, isRouteKind, register, type PushData } from './push';
 
 /**
  * Everything that happens *because* a notification exists: registering this
@@ -168,9 +168,10 @@ export function PushNotifications() {
         return;
       }
 
+      // A route push opens the Route tab, where its stops are listed.
       // A bulk assign, or anything this build does not recognise — a newer
       // server must never strand the driver on whatever screen they were on.
-      router.push('/');
+      router.push(isRouteKind(data.kind) ? '/routes' : '/');
     };
 
     void Notifications.getLastNotificationResponseAsync().then((last) => {

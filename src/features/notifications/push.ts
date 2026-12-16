@@ -55,7 +55,7 @@ Notifications.setNotificationHandler({
  *
  * The three `route-*` kinds carry `routeId` and nothing else: the route is read
  * from `GET /api/routes/me`, never from the push, and a tap on one lands on the
- * work list (the Route section is on it) through the same fall-through.
+ * Route tab (`/routes`).
  *
  * Treat the union as open. A newer server may send a kind this build has never
  * heard of, and the tap handler falls through to the list rather than doing
@@ -97,7 +97,7 @@ export function touchesRoute(kind: unknown): boolean {
  *
  * Its own pair of listeners beside the ones in `PushNotifications.tsx`, which
  * keep doing exactly what they did (refresh `['tasks']`, open the right screen;
- * a route kind already falls through to `/` there). This only adds the route
+ * a route kind already opens `/routes` there). This only adds the route
  * refresh, for a foreground arrival and for a tap alike. Returns the teardown,
  * like `startProofSync`, so a root `useEffect` can own it.
  */

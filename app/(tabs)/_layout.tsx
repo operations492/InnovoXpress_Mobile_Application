@@ -6,9 +6,13 @@ import { useConversations } from '@/features/chat/queries';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
- * Five tabs. **Vehicle**, the sixth in the mockup, still has no table, no
- * endpoint and no data behind it — shipping it as a dead tab would teach drivers
- * that parts of the app do not work.
+ * Six tabs. **Vehicle**, from the mockup, still has no table, no endpoint and
+ * no data behind it — shipping it as a dead tab would teach drivers that parts
+ * of the app do not work.
+ *
+ * **Route** is the planned route dispatch sent (`app/(tabs)/routes.tsx`). The
+ * file is `routes`, not `route`, so its URL cannot clash with the `app/route/`
+ * stack of scan, sign and deliver screens.
  *
  * **Chat** is live against `/api/chat`. The router-level gate there is `driver`,
  * and every `/:id` route is guarded by membership rather than role, so a driver
@@ -60,6 +64,15 @@ export default function TabsLayout() {
           title: 'Tasks',
           tabBarIcon: ({ color: tint, focused }) => (
             <TabIcon name="check-square" tint={tint} focused={focused} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="routes"
+        options={{
+          title: 'Route',
+          tabBarIcon: ({ color: tint, focused }) => (
+            <TabIcon name="truck" tint={tint} focused={focused} />
           ),
         }}
       />

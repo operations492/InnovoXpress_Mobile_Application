@@ -229,7 +229,7 @@ export default function RouteSignScreen() {
       if (clearScans) void loads.clear();
       void queryClient.invalidateQueries({ queryKey: routeKeys.all });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      router.replace('/');
+      router.replace('/routes');
     },
     [loads, queryClient, router],
   );
@@ -477,10 +477,10 @@ export default function RouteSignScreen() {
         />
         <View style={[styles.emptyAction, { paddingBottom: insets.bottom + 16 }]}>
           <SecondaryButton
-            label={route ? 'Back to load scan' : 'Back to tasks'}
+            label={route ? 'Back to load scan' : 'Back to route'}
             icon="arrow-left"
             onPress={() =>
-              router.canGoBack() ? router.back() : router.replace(route ? '/route/scan' : '/')
+              router.canGoBack() ? router.back() : router.replace(route ? '/route/scan' : '/routes')
             }
           />
         </View>

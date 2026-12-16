@@ -23,7 +23,6 @@ import { TaskCard } from '@/components/TaskCard';
 import { Tiny } from '@/components/Text';
 import { usePendingProofIds } from '@/features/pod/usePendingProof';
 import { useMyRoute } from '@/features/route/queries';
-import { RouteSection } from '@/features/route/RouteSection';
 import { routeOrderIds } from '@/features/route/routeRun';
 import { filterTasks, isFiltering, type DueFilter } from '@/features/tasks/filter';
 import { useMyHistory, useMyTasks } from '@/features/tasks/queries';
@@ -133,14 +132,13 @@ export default function TasksScreen() {
   const queuedIds = usePendingProofIds();
 
   /*
-   * The planned route dispatch sent, if any. Its orders live in the Route
-   * section below the list, in route order, so they are taken out of the
-   * Active and Carrying lanes rather than shown twice. With no route (or an
-   * empty one) the set is empty and the screen is exactly what it was.
+   * The planned route dispatch sent, if any. Its orders live on the Route
+   * tab, in route order, so they are taken out of the Active and Carrying
+   * lanes rather than shown twice. With no route (or an empty one) the set is
+   * empty and the screen is exactly what it was.
    */
   const myRoute = useMyRoute();
   const route = myRoute.data;
-  const hasRoute = Boolean(route && route.stops.length > 0);
   const routeIds = useMemo<ReadonlySet<string>>(
     () => (route && route.stops.length > 0 ? routeOrderIds(route) : NO_ROUTE_IDS),
     [route],
@@ -169,7 +167,7 @@ export default function TasksScreen() {
     const live = [...(data ?? [])]
       .sort((a, b) => at(b.updatedAt) - at(a.updatedAt))
       .filter((t) => t.status !== 'DELIVERED');
-    // Route orders are listed in the Route section, not here — except while
+    // Route orders are listed on the Route tab, not here — except while
     // searching (see `filtered`). With no route this is `live` unchanged.
     const active = routeIds.size > 0 ? live.filter((t) => !routeIds.has(t.id)) : live;
 
@@ -221,7 +219,7 @@ export default function TasksScreen() {
   const filtered = useMemo(() => {
     /*
      * A search looks through every live job, route orders included. They are
-     * left out of the idle lanes only because the Route section lists them;
+     * left out of the idle lanes only because the Route tab lists them;
      * leaving them out of a search too would answer "no job matches" for an
      * order that is live and assigned, just sitting in the route.
      */
@@ -259,12 +257,11 @@ export default function TasksScreen() {
   const loadingMore = onHistory && history.isFetchingNextPage;
 
   /*
-   * With a route and nothing else to do in this lane, the Route section takes
-   * the whole height rather than sharing it with an empty-lane message that
-   * would claim the driver has nothing left. A search or the Completed lane
-   * keeps the list, because there an empty list is an answer worth seeing.
+   * Live jobs held back from the lanes because they are on the route. An empty
+   * lane then points at the Route tab rather than claiming the driver has
+   * nothing left. With no route this is always false.
    */
-  const routeFull = hasRoute && shown.length === 0 && !filtering && !onHistory;
+  const onRoute = lanes.live.length > lanes.active.length;
 
   const loadMore = useCallback(() => {
     if (!hasMore) return;
@@ -565,91 +562,83 @@ export default function TasksScreen() {
         </View>
       ) : null}
 
-      {routeFull ? null : (
-        <FlatList
-          data={shown}
-          keyExtractor={(t) => t.id}
-          renderItem={({ item }) => (
-            <TaskCard task={item} onPress={() => open(item)} queued={queuedIds.has(item.id)} />
-          )}
-          // Shares the height equally with the Route section when there is one.
-          style={hasRoute ? styles.half : undefined}
-          contentContainerStyle={[
-            styles.list,
-            shown.length === 0 ? styles.listEmpty : null,
-            // The bottom inset belongs to the Route section when it sits below.
-            { paddingBottom: hasRoute ? 14 : insets.bottom + 24 },
-          ]}
-          ItemSeparatorComponent={() => <View style={styles.gap} />}
-          /*
-           * Dismiss the keyboard as the driver starts scrolling the results.
-           *
-           * `on-drag` rather than a tap handler: the gesture that means "I am done
-           * typing, let me read" is the scroll itself, and on a short run the
-           * keyboard otherwise covers most of what was just found.
-           */
-          keyboardDismissMode="on-drag"
-          keyboardShouldPersistTaps="handled"
-          /*
-           * On the live lanes this widens the window over rows already held; on
-           * Completed it fetches the next page from the server. Both are worth
-           * doing — it is the mounted cards, not the JSON, that make a long list
-           * scroll badly, and it is the JSON, not the cards, that makes a long
-           * archive expensive to open.
-           *
-           * Fires slightly before the end so the next batch is in place by the
-           * time the driver's thumb gets there.
-           */
-          onEndReached={loadMore}
-          onEndReachedThreshold={0.4}
-          ListFooterComponent={
-            <ListFooter
+      <FlatList
+        data={shown}
+        keyExtractor={(t) => t.id}
+        renderItem={({ item }) => (
+          <TaskCard task={item} onPress={() => open(item)} queued={queuedIds.has(item.id)} />
+        )}
+        contentContainerStyle={[
+          styles.list,
+          shown.length === 0 ? styles.listEmpty : null,
+          { paddingBottom: insets.bottom + 24 },
+        ]}
+        ItemSeparatorComponent={() => <View style={styles.gap} />}
+        /*
+         * Dismiss the keyboard as the driver starts scrolling the results.
+         *
+         * `on-drag` rather than a tap handler: the gesture that means "I am done
+         * typing, let me read" is the scroll itself, and on a short run the
+         * keyboard otherwise covers most of what was just found.
+         */
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
+        /*
+         * On the live lanes this widens the window over rows already held; on
+         * Completed it fetches the next page from the server. Both are worth
+         * doing — it is the mounted cards, not the JSON, that make a long list
+         * scroll badly, and it is the JSON, not the cards, that makes a long
+         * archive expensive to open.
+         *
+         * Fires slightly before the end so the next batch is in place by the
+         * time the driver's thumb gets there.
+         */
+        onEndReached={loadMore}
+        onEndReachedThreshold={0.4}
+        ListFooterComponent={
+          <ListFooter
+            onHistory={onHistory}
+            filtering={filtering}
+            shown={shown.length}
+            matches={list.length}
+            loaded={lanes.completed.length}
+            total={completedTotal}
+            hasMore={Boolean(hasMore)}
+            loading={loadingMore}
+          />
+        }
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => {
+              void refetch();
+              // A route dispatch just sent moves its orders out of the lanes on the same pull.
+              void myRoute.refetch();
+            }}
+            tintColor={color.primary}
+            colors={[color.primary]}
+          />
+        }
+        /*
+         * An empty list means two completely different things, and conflating
+         * them is how a driver concludes their work has vanished. "Nothing left
+         * to do" is the happy end of a shift; "no matches" is a query they can
+         * undo, so it comes with the button that undoes it.
+         */
+        ListEmptyComponent={
+          filtering ? (
+            <NoMatches
+              query={deferredQuery}
+              due={due}
               onHistory={onHistory}
-              filtering={filtering}
-              shown={shown.length}
-              matches={list.length}
-              loaded={lanes.completed.length}
-              total={completedTotal}
-              hasMore={Boolean(hasMore)}
-              loading={loadingMore}
+              moreToLoad={Boolean(history.hasNextPage)}
+              onClear={clearFilters}
             />
-          }
-          refreshControl={
-            <RefreshControl
-              refreshing={isRefetching}
-              onRefresh={() => {
-                void refetch();
-                // A route dispatch just sent shows up on the same pull.
-                void myRoute.refetch();
-              }}
-              tintColor={color.primary}
-              colors={[color.primary]}
-            />
-          }
-          /*
-           * An empty list means two completely different things, and conflating
-           * them is how a driver concludes their work has vanished. "Nothing left
-           * to do" is the happy end of a shift; "no matches" is a query they can
-           * undo, so it comes with the button that undoes it.
-           */
-          ListEmptyComponent={
-            filtering ? (
-              <NoMatches
-                query={deferredQuery}
-                due={due}
-                onHistory={onHistory}
-                moreToLoad={Boolean(history.hasNextPage)}
-                onClear={clearFilters}
-              />
-            ) : (
-              <LaneEmpty lane={lane} />
-            )
-          }
-        />
-      )}
-
-      {/* Own scroll; flex 1 under the list, or the whole height when the lane is empty. */}
-      {hasRoute ? <RouteSection style={styles.half} /> : null}
+          ) : (
+            <LaneEmpty lane={lane} onRoute={onRoute} />
+          )
+        }
+      />
     </View>
   );
 }
@@ -840,7 +829,25 @@ function NoMatches({
  * Each lane is empty for a different reason, and saying which is the difference
  * between "you are done" and "something is broken".
  */
-function LaneEmpty({ lane }: { lane: Lane }) {
+function LaneEmpty({ lane, onRoute }: { lane: Lane; onRoute: boolean }) {
+  /*
+   * Route orders are kept out of Active and Carrying, so an empty lane may only
+   * mean the work is on the Route tab — say that rather than "all done".
+   */
+  if (onRoute && lane !== 'completed') {
+    return (
+      <EmptyState
+        icon="truck"
+        title="Your route is on the Route tab"
+        message={
+          lane === 'carrying'
+            ? 'Route parcels you have picked up are tracked there. Others appear here the moment you capture their pickup proof.'
+            : 'Its stops are listed there, in order. Jobs outside the route appear here as soon as dispatch assigns them.'
+        }
+      />
+    );
+  }
+
   if (lane === 'carrying') {
     return (
       <EmptyState
@@ -964,8 +971,6 @@ const styles = StyleSheet.create({
 
   list: { padding: 14 },
   listEmpty: { flexGrow: 1 },
-  // The jobs list and the Route section split the height between them.
-  half: { flex: 1 },
   gap: { height: 12 },
 
   // The empty state centres itself in the available space; the button sits

@@ -438,9 +438,9 @@ export default function RouteLoadScanScreen() {
         />
         <View style={[styles.emptyAction, { paddingBottom: insets.bottom + 16 }]}>
           <SecondaryButton
-            label="Back to tasks"
+            label="Back to route"
             icon="arrow-left"
-            onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))}
+            onPress={() => (router.canGoBack() ? router.back() : router.replace('/routes'))}
           />
         </View>
       </View>
