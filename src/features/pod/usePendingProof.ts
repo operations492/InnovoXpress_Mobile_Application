@@ -28,6 +28,11 @@ import type { PendingProof } from './outbox';
  * One poll for the whole list. The per-row alternative — every card calling
  * `usePendingProof` — would read the queue once per visible card every three
  * seconds, which on a scrolling list is a lot of disk for one boolean.
+ *
+ * Includes every order inside a queued route pickup batch. `outbox.list()`
+ * leaves batches out (no single id), so without this an offline Finish & sign
+ * showed the route's stops as unsigned until the batch landed. Ordinary jobs
+ * are never in a batch, so the Tasks list is unaffected.
  */
 export function usePendingProofIds(): Set<string> {
   const [ids, setIds] = useState<Set<string>>(() => new Set());
@@ -36,10 +41,13 @@ export function usePendingProofIds(): Set<string> {
     let active = true;
 
     const refresh = async () => {
-      const all = await outbox.list();
+      const [all, batched] = await Promise.all([
+        outbox.list(),
+        outbox.batchPickupOrderIds().catch(() => new Set<string>()),
+      ]);
       if (!active) return;
       setIds((previous) => {
-        const next = new Set(all.map((e) => e.consignmentId));
+        const next = new Set([...all.map((e) => e.consignmentId), ...batched]);
         // Same contents means the same object, so every card memoised on this
         // set keeps its identity and the list does not re-render on a tick.
         if (next.size === previous.size && [...next].every((id) => previous.has(id))) {

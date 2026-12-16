@@ -2,9 +2,10 @@ import { AppState, Platform } from 'react-native';
 
 import { ApiError } from '@/api/client';
 import * as endpoints from '@/api/endpoints';
+import type { PickupBatchResult } from '@/api/types';
 import { env } from '@/lib/env';
 import * as outbox from './outbox';
-import type { PendingUpload } from './outbox';
+import type { PendingBatchPickup, PendingUpload } from './outbox';
 
 /**
  * Sending whatever proof is waiting.
@@ -160,7 +161,140 @@ async function send(entry: PendingUpload): Promise<void> {
     itemCount: entry.itemCount,
     note: entry.note,
     idempotencyKey: entry.idempotencyKey,
+    // Undefined on every entry captured without a scan, which sends neither.
+    scanCode: entry.scanCode,
+    scanMethod: entry.scanCode ? entry.scanMethod : undefined,
   });
+}
+
+function describeBatch(entry: PendingBatchPickup): string {
+  return `batch pickup of ${entry.orders.length} order(s) captured ${entry.queuedAt}`;
+}
+
+/**
+ * Send one stored batch pickup — the screen's call and the queue's alike.
+ *
+ * Takes no notice of `armed` or `inFlight`: the Finish & sign screen calls this
+ * with its own unarmed, in-flight stash, and the drain with an armed one. Either
+ * way it is the stored copy that goes, under the stored idempotency key, so a
+ * send by both would still be one batch on the server.
+ *
+ * Any 2xx removes the entry, even when some orders were refused: the server has
+ * answered, and those orders stay at pickup where the driver can sign for them
+ * again. The refusals are logged and recorded (`outbox.recordBatchFailures`)
+ * rather than dropped in silence. A failure throws with the entry untouched —
+ * whether it is kept is the caller's decision, by `isRetryable`.
+ *
+ * `timeoutMs` is for the screen, which bounds the wait at the dock the way
+ * complete.tsx does; the drain leaves it at the upload default.
+ */
+export async function sendBatchPickupNow(
+  entry: PendingBatchPickup,
+  options: { timeoutMs?: number } = {},
+): Promise<PickupBatchResult> {
+  const files = outbox.materialise(entry);
+  if (!files?.photo) {
+    throw new ApiError(
+      422,
+      'FILES_MISSING',
+      'The stored photo and signature for this pickup are no longer on the device.',
+    );
+  }
+
+  const result = await endpoints.pickupBatch(
+    {
+      photoUri: files.photo.uri,
+      signatureUri: files.signature.uri,
+      signedByName: entry.signedByName,
+      note: entry.note,
+      orders: entry.orders,
+    },
+    entry.idempotencyKey,
+    options.timeoutMs ? { timeoutMs: options.timeoutMs } : {},
+  );
+
+  /*
+   * The server has it; a failed removal must not turn that into an error. Left
+   * behind, the entry is adopted at the next start and replays the same key,
+   * which the server answers with the same batch.
+   */
+  try {
+    await outbox.remove(entry.id);
+  } catch (e) {
+    console.warn(
+      `[pod] sent ${describeBatch(entry)} but could not remove it from the outbox:`,
+      e instanceof Error ? e.message : String(e),
+    );
+  }
+
+  if (result.failed.length > 0) {
+    console.warn(
+      `[pod] ${describeBatch(entry)}: ${result.counts.pickedUp} picked up, ` +
+        `${result.failed.length} refused — ` +
+        result.failed.map((f) => `${f.orderNo ?? f.id}: ${f.message}`).join('; '),
+    );
+    await outbox.recordBatchFailures(result.failed);
+  } else if (__DEV__) {
+    console.log(`[pod] sent ${describeBatch(entry)}`);
+  }
+
+  onSent?.();
+  return result;
+}
+
+/** Record that none of a batch's orders were picked up, because the batch itself was dropped. */
+function noteBatchDropped(entry: PendingBatchPickup, code: string, message: string): Promise<void> {
+  return outbox.recordBatchFailures(
+    entry.orders.map((o) => ({ id: o.consignmentId, orderNo: null, code, message })),
+  );
+}
+
+/**
+ * The drain's handling of one batch pickup: the same rules as a proof.
+ *
+ * Returns to move on to the next entry; throws to stop the pass. There is no
+ * "already stored?" check on a 409 here: a batch reports each order's refusal
+ * in its 2xx body, so a whole-request 4xx is a refusal of the request itself.
+ */
+async function drainBatchPickup(entry: PendingBatchPickup): Promise<void> {
+  if (entry.attempts >= MAX_ATTEMPTS) {
+    await outbox.remove(entry.id);
+    await noteBatchDropped(
+      entry,
+      'GAVE_UP',
+      `The pickup could not be sent after ${entry.attempts} attempts.`,
+    );
+    console.warn(
+      `[pod] giving up on ${describeBatch(entry)} after ${entry.attempts} attempts — ` +
+        'dropped so the rest of the queue can drain',
+    );
+    return;
+  }
+
+  try {
+    await sendBatchPickupNow(entry);
+    /*
+     * sendBatchPickupNow tolerates a failed removal for the screen's sake; the
+     * drain must not peek the same entry straight back and send it again with
+     * no attempt counted and no backoff. Left behind, it is a retryable failure.
+     */
+    if ((await outbox.peek())?.id === entry.id) {
+      throw new Error('Sent batch pickup is still in the outbox; retrying later');
+    }
+  } catch (e) {
+    if (!isRetryable(e)) {
+      // Permanent: the server will say the same thing forever. See `drain`.
+      await outbox.remove(entry.id);
+      const message = e instanceof Error ? e.message : String(e);
+      await noteBatchDropped(entry, e instanceof ApiError ? e.code : 'REFUSED', message);
+      console.warn(`[pod] ${describeBatch(entry)} was refused and has been dropped:`, message);
+      return;
+    }
+
+    // Counted, then the pass stops — strictly oldest-first, as for proofs.
+    await outbox.recordAttempt(entry.id);
+    throw e;
+  }
 }
 
 /** One pass: send everything queued, oldest first, stopping at the first thing that cannot go. */
@@ -172,6 +306,16 @@ async function drain(): Promise<void> {
 
     const entry = await outbox.peek();
     if (!entry) return;
+
+    /*
+     * A route's batch pickup holds its place in the order like anything else —
+     * a delivery captured after it must not overtake it — but goes through its
+     * own endpoint. Same attempt cap, same retryable rule.
+     */
+    if (outbox.isBatchPickup(entry)) {
+      await drainBatchPickup(entry);
+      continue;
+    }
 
     if (entry.attempts >= MAX_ATTEMPTS) {
       await outbox.remove(entry.id);
@@ -218,6 +362,20 @@ async function drain(): Promise<void> {
             console.log(`[pod] ${entry.orderNo} was already closed — dropping from queue`);
           }
           onSent?.();
+          continue;
+        }
+
+        /*
+         * Only an entry captured from a scan can get this: the server says the
+         * code is not this order's parcel, and it will say so on every retry.
+         * Kept, it would hold the whole queue hostage until MAX_ATTEMPTS.
+         */
+        if (e.code === 'SCAN_MISMATCH') {
+          await outbox.remove(entry.id);
+          console.warn(
+            `[pod] ${entry.orderNo} (${entry.leg}) was refused — scanned code does not ` +
+              `match — and has been dropped: ${e.message}`,
+          );
           continue;
         }
 

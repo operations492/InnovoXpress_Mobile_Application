@@ -241,6 +241,28 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
           'InnovoXpress uses the camera to photograph proof of pickup and delivery.',
       },
     ],
+    /**
+     * The live barcode scanner for a planned route: the load scan at the pickup
+     * (`app/route/scan.tsx`) and the scan-to-deliver check at each stop
+     * (`app/route/deliver.tsx`). `expo-image-picker` above only takes stills, so
+     * a viewfinder that reads parcel labels needs its own module.
+     *
+     * Both plugins write the same iOS camera string, so this one names BOTH uses
+     * — scanning and photographing — and stays truthful whichever one lands.
+     * The Android CAMERA permission is already in the explicit list above.
+     *
+     * `recordAudioAndroid: false` for the same reason RECORD_AUDIO is blocked:
+     * the scanner never records video, so it has no business asking for the
+     * microphone.
+     */
+    [
+      'expo-camera',
+      {
+        cameraPermission:
+          'Innovo Xpress uses the camera to scan parcel labels and to photograph proof of pickup and delivery.',
+        recordAudioAndroid: false,
+      },
+    ],
   ],
 
   experiments: { typedRoutes: true },

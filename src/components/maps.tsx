@@ -70,12 +70,18 @@ export interface MarkerProps {
   /** Any colour string; it is handed to CSS, not to a native pin palette. */
   pinColor?: string;
   /**
-   * One or two characters drawn inside the pin.
+   * A short glyph drawn inside the pin: a letter, or a stop number.
    *
    * Colour alone cannot say what a stop IS — it has to be learned from a legend
-   * and is invisible to a colour-blind driver. A letter is read directly.
+   * and is invisible to a colour-blind driver. A letter is read directly. Up to
+   * two characters fit at the normal size; three or more are drawn smaller.
    */
   label?: string;
+  /**
+   * The pin itself was tapped — the first tap, as in `react-native-maps`. The
+   * callout still opens when the pin has a title.
+   */
+  onPress?: () => void;
   onCalloutPress?: () => void;
 }
 
@@ -106,6 +112,7 @@ interface MarkerSpec {
   color: string;
   label: string | null;
   tappable: boolean;
+  pressable: boolean;
 }
 
 interface LineSpec {
@@ -119,10 +126,12 @@ function readChildren(children: ReactNode): {
   markers: MarkerSpec[];
   lines: LineSpec[];
   handlers: Map<string, () => void>;
+  presses: Map<string, () => void>;
 } {
   const markers: MarkerSpec[] = [];
   const lines: LineSpec[] = [];
   const handlers = new Map<string, () => void>();
+  const presses = new Map<string, () => void>();
 
   Children.toArray(children).forEach((child, index) => {
     if (!isValidElement(child)) return;
@@ -134,6 +143,7 @@ function readChildren(children: ReactNode): {
       // re-renders and the WebView is not told to rebuild every pin each time.
       const id = child.key != null ? String(child.key) : `m${index}`;
       if (p.onCalloutPress) handlers.set(id, p.onCalloutPress);
+      if (p.onPress) presses.set(id, p.onPress);
       markers.push({
         id,
         lat: p.coordinate.latitude,
@@ -143,6 +153,7 @@ function readChildren(children: ReactNode): {
         color: p.pinColor ?? color.primary,
         label: p.label ?? null,
         tappable: Boolean(p.onCalloutPress),
+        pressable: Boolean(p.onPress),
       });
       return;
     }
@@ -158,7 +169,7 @@ function readChildren(children: ReactNode): {
     }
   });
 
-  return { markers, lines, handlers };
+  return { markers, lines, handlers, presses };
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +225,8 @@ const HTML = `<!DOCTYPE html>
     /* A dark tile under a white glyph is the one case the ring cannot save. */
     text-shadow: 0 1px 1px rgba(0,0,0,.25);
   }
+  /* A three-digit stop number still has to fit inside the same ring. */
+  .ix-pin.ix-lab.ix-sm { font-size: 10px; letter-spacing: -0.3px; }
   .ix-me {
     width: 14px; height: 14px; border-radius: 50%;
     background: ${color.primary}; border: 3px solid #fff; box-sizing: border-box;
@@ -240,6 +253,13 @@ const HTML = `<!DOCTYPE html>
     if (window.ReactNativeWebView) {
       window.ReactNativeWebView.postMessage(JSON.stringify(payload));
     }
+  }
+
+  /** Titles are names out of order data: text to show, never markup to run. */
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
   }
 
   /** Web-Mercator: one zoom level per halving of the visible longitude span. */
@@ -275,8 +295,8 @@ const HTML = `<!DOCTYPE html>
 
     markers.forEach(function (m) {
       var size = m.label ? 28 : 16;
-      var cls = m.label ? 'ix-pin ix-lab' : 'ix-pin';
-      var text = m.label ? String(m.label) : '';
+      var text = m.label ? esc(m.label) : '';
+      var cls = m.label ? 'ix-pin ix-lab' + (String(m.label).length > 2 ? ' ix-sm' : '') : 'ix-pin';
 
       var icon = L.divIcon({
         className: '',
@@ -288,16 +308,27 @@ const HTML = `<!DOCTYPE html>
 
       if (m.title || m.description) {
         var html = '';
-        if (m.title) html += '<div class="ix-t">' + m.title + '</div>';
-        if (m.description) html += '<div class="ix-d">' + m.description + '</div>';
+        if (m.title) html += '<div class="ix-t">' + esc(m.title) + '</div>';
+        if (m.description) html += '<div class="ix-d">' + esc(m.description) + '</div>';
         marker.bindPopup(html);
       }
       if (m.tappable) {
-        // The popup is the callout, so tapping it is the callout press.
+        // The popup is the callout, so tapping it is the callout press. Leaflet
+        // reuses the popup's element every time it opens, so the listener goes
+        // on once — attached per opening, a pin opened three times fired its
+        // callout three times on one tap.
         marker.on('popupopen', function (e) {
-          e.popup.getElement().addEventListener('click', function () {
+          var el = e.popup.getElement();
+          if (!el || el.ixCallout) return;
+          el.ixCallout = true;
+          el.addEventListener('click', function () {
             post({ type: 'callout', id: m.id });
           });
+        });
+      }
+      if (m.pressable) {
+        marker.on('click', function () {
+          post({ type: 'press', id: m.id });
         });
       }
     });
@@ -362,7 +393,10 @@ export const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
   const web = useRef<WebView>(null);
   const [ready, setReady] = useState(false);
 
-  const { markers, lines, handlers } = useMemo(() => readChildren(children), [children]);
+  const { markers, lines, handlers, presses } = useMemo(
+    () => readChildren(children),
+    [children],
+  );
 
   /*
    * Handlers are held in a ref as well as in state.
@@ -375,6 +409,10 @@ export const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
   useEffect(() => {
     handlerRef.current = handlers;
   }, [handlers]);
+  const pressRef = useRef(presses);
+  useEffect(() => {
+    pressRef.current = presses;
+  }, [presses]);
 
   const run = useCallback((js: string) => {
     // The trailing `true` is required: injectJavaScript evaluates the string and
@@ -394,24 +432,32 @@ export const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
     [run],
   );
 
-  // Initial framing, once the page says it is up. Re-run if the region changes
-  // identity — the screens memoise it, so this is not every render.
+  // Initial framing, once the page says it is up. Re-run when the region's
+  // VALUES change, not its identity: a screen that rebuilds an equal region on
+  // a re-render (the map tab does, on every clock tick and every pin tap) would
+  // otherwise snap the map back to the framing under the driver's finger.
+  const viewLat = initialRegion?.latitude;
+  const viewLng = initialRegion?.longitude;
+  const viewLngDelta = initialRegion?.longitudeDelta;
   useEffect(() => {
-    if (!ready || !initialRegion) return;
-    run(
-      `window.ixSetView(${initialRegion.latitude}, ${initialRegion.longitude}, ${initialRegion.longitudeDelta})`,
-    );
-  }, [ready, initialRegion, run]);
+    if (!ready || viewLat == null || viewLng == null || viewLngDelta == null) return;
+    run(`window.ixSetView(${viewLat}, ${viewLng}, ${viewLngDelta})`);
+  }, [ready, viewLat, viewLng, viewLngDelta, run]);
 
   useEffect(() => {
     if (!ready) return;
     run(`window.ixGestures(${scrollEnabled && zoomEnabled})`);
   }, [ready, scrollEnabled, zoomEnabled, run]);
 
+  // Redrawn when what is drawn changes, compared as text. A redraw clears every
+  // pin, which also closes the callout the driver just opened — so a re-render
+  // that changed nothing on the map must not cause one.
+  const markersJson = JSON.stringify(markers);
+  const linesJson = JSON.stringify(lines);
   useEffect(() => {
     if (!ready) return;
-    run(`window.ixDraw(${JSON.stringify(markers)}, ${JSON.stringify(lines)})`);
-  }, [ready, markers, lines, run]);
+    run(`window.ixDraw(${markersJson}, ${linesJson})`);
+  }, [ready, markersJson, linesJson, run]);
 
   /**
    * The driver's own dot, from the LAST KNOWN position rather than a fresh fix.
@@ -461,6 +507,7 @@ export const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(
             const msg = JSON.parse(e.nativeEvent.data) as { type: string; id?: string };
             if (msg.type === 'ready') setReady(true);
             else if (msg.type === 'callout' && msg.id) handlerRef.current.get(msg.id)?.();
+            else if (msg.type === 'press' && msg.id) pressRef.current.get(msg.id)?.();
           } catch {
             // A message we do not understand is not worth a crash.
           }

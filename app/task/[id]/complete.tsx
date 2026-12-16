@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useQueryClient } from '@tanstack/react-query';
 
 import { ApiError } from '@/api/client';
 import * as endpoints from '@/api/endpoints';
@@ -37,6 +38,7 @@ import { isRetryable } from '@/features/pod/sync';
 import * as proofSync from '@/features/pod/sync';
 import { useStopPaperwork } from '@/features/pod/documents';
 import { usePendingProof } from '@/features/pod/usePendingProof';
+import { routeKeys } from '@/features/route/queries';
 import { useCaptureProof, useProofs, useTask } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
 import { formatBytes, formatStamp } from '@/lib/format';
@@ -57,16 +59,33 @@ export default function CompleteTaskScreen() {
     id,
     leg: legParam,
     view,
+    scanCode: scanCodeParam,
+    scanMethod: scanMethodParam,
   } = useLocalSearchParams<{
     id: string;
     leg?: string;
     view?: string;
+    scanCode?: string;
+    scanMethod?: string;
   }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const queryClient = useQueryClient();
 
   const leg: PodLeg = legParam === 'DELIVERY' ? 'DELIVERY' : 'PICKUP';
   const readOnly = view === '1';
+
+  /*
+   * The parcel scanned on the route's "Scan to deliver" screen, if that is how
+   * the driver got here. Delivery only, and only ever added to the proof — a
+   * stop opened any other way sends exactly what it always did.
+   */
+  const scan = useMemo((): { scanCode: string; scanMethod: 'SCANNED' | 'KEYED' } | null => {
+    if (leg !== 'DELIVERY' || typeof scanCodeParam !== 'string') return null;
+    const scanCode = scanCodeParam.trim();
+    if (!scanCode) return null;
+    return { scanCode, scanMethod: scanMethodParam === 'KEYED' ? 'KEYED' : 'SCANNED' };
+  }, [leg, scanCodeParam, scanMethodParam]);
 
   const { data: task, isLoading, isError, error, refetch } = useTask(id);
   const capture = useCaptureProof(id ?? '');
@@ -321,6 +340,7 @@ export default function CompleteTaskScreen() {
          * creating a second one.
          */
         idempotencyKey,
+        ...(scan ?? {}),
       });
     } catch (queueError) {
       // Loud, not quiet: reaching here means the driver is about to be told
@@ -332,7 +352,7 @@ export default function CompleteTaskScreen() {
       );
       return null;
     }
-  }, [task, photo, signature, counted, leg, signedByName, note, idempotencyKey]);
+  }, [task, photo, signature, counted, leg, signedByName, note, idempotencyKey, scan]);
 
   /** Leave it queued and tell the driver it is safe. Returns true if we navigated away. */
   const keepQueued = useCallback(
@@ -449,6 +469,7 @@ export default function CompleteTaskScreen() {
          * still being a bounded wait at a customer's door.
          */
         timeoutMs: 30_000,
+        ...(scan ?? {}),
       });
 
       /*
@@ -464,6 +485,13 @@ export default function CompleteTaskScreen() {
       // The signature file has served its purpose the moment the server has it.
       discardFile(signature.uri);
       setSignature(null);
+
+      /*
+       * The route section and map keep their own copy of this stop. Without a
+       * re-read they show it as the next stop until the 45 s poll. A no-op
+       * when the driver has no route loaded.
+       */
+      void queryClient.invalidateQueries({ queryKey: routeKeys.all });
 
       router.replace(`/task/${task.id}`);
     } catch (e) {
@@ -501,6 +529,35 @@ export default function CompleteTaskScreen() {
        * and sent again without walking back to the door.
        */
       if (stashedId) await podOutbox.remove(stashedId);
+
+      /*
+       * The server did not accept the scanned code for this order. Only
+       * possible when this screen was opened from a scan, and it is not a
+       * closed stop — the way out is to scan the right parcel.
+       */
+      if (
+        scan &&
+        e instanceof ApiError &&
+        e.isConflict &&
+        ((e as unknown as { code?: unknown }).code === 'SCAN_MISMATCH' ||
+          /does not belong to/i.test(e.message))
+      ) {
+        void showDialog({
+          title: 'Barcode does not match',
+          tone: 'warn',
+          icon: 'maximize',
+          message: messageFor(e),
+          actions: [
+            {
+              label: 'Scan again',
+              style: 'primary',
+              onPress: () => router.replace(`/route/deliver?id=${task.id}`),
+            },
+            { label: 'Cancel', style: 'cancel' },
+          ],
+        });
+        return;
+      }
 
       /*
        * A 409 here is usually paperwork, not a closed stop.
@@ -563,6 +620,8 @@ export default function CompleteTaskScreen() {
     note,
     idempotencyKey,
     router,
+    scan,
+    queryClient,
   ]);
 
   /**
@@ -676,6 +735,16 @@ export default function CompleteTaskScreen() {
             {party?.name} · {party?.line1}
           </Small>
         </View>
+
+        {scan ? (
+          <View style={styles.scanLine}>
+            <Icon name="maximize" size={13} color={color.success} />
+            <Tiny style={styles.scanText} numberOfLines={1}>
+              {scan.scanMethod === 'KEYED' ? 'Typed in' : 'Scanned'}{' '}
+              <Mono style={styles.scanCode}>{scan.scanCode}</Mono>
+            </Tiny>
+          </View>
+        ) : null}
 
         <View style={styles.field}>
           <Tiny style={styles.label}>{leg === 'PICKUP' ? 'Handed over by' : 'Received by'}</Tiny>
@@ -1150,6 +1219,17 @@ const styles = StyleSheet.create({
     backgroundColor: color.primarySoft,
   },
   stopText: { flex: 1, color: color.body, fontSize: 12.5, lineHeight: 17 },
+
+  scanLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    backgroundColor: color.successSoft,
+  },
+  scanText: { flex: 1, fontSize: 11.5, color: color.body },
+  scanCode: { fontFamily: font.mono, fontSize: 11.5, color: color.ink },
 
   field: {
     paddingHorizontal: 18,

@@ -39,6 +39,7 @@ import { DialogHost } from '@/components/Dialog';
 import { LocationGate } from '@/components/LocationGate';
 import { LoadingState } from '@/components/States';
 import { PushNotifications } from '@/features/notifications/PushNotifications';
+import { startRoutePushRefresh } from '@/features/notifications/push';
 import { startProofSync } from '@/features/pod/sync';
 import { env } from '@/lib/env';
 import { startQueryFocusTracking } from '@/lib/queryFocus';
@@ -140,10 +141,24 @@ export default function RootLayout() {
    * At the root rather than on the POD screen, because the whole point is that
    * it runs when that screen is long gone — the driver captured in a basement
    * three stops ago and has not thought about it since. Refreshing the task
-   * queries afterwards is what makes the job show as delivered once it lands.
+   * queries afterwards is what makes the job show as delivered once it lands —
+   * and the route, whose stops and progress the same proof (or a queued batch
+   * pickup) just moved.
    */
   useEffect(
-    () => startProofSync(() => void queryClient.invalidateQueries({ queryKey: ['tasks'] })),
+    () =>
+      startProofSync(() => {
+        void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+        void queryClient.invalidateQueries({ queryKey: ['route'] });
+      }),
+    [queryClient],
+  );
+
+  // A route sent, resent or cleared — or an order taken off it — refetches the
+  // route the moment the push lands or is tapped, not at the next 45 s poll.
+  useEffect(
+    () =>
+      startRoutePushRefresh(() => void queryClient.invalidateQueries({ queryKey: ['route'] })),
     [queryClient],
   );
 

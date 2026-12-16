@@ -430,3 +430,121 @@ export interface StopDocuments {
   /** Already filtered to the stop asked for — paperwork for the other leg is absent. */
   documents: OrderDocument[];
 }
+
+// ------------------------------------------------------------ GET /routes/me
+
+/**
+ * Where an order on a planned route is collected:
+ * - `START` — at the route's start, part of the one shared pickup;
+ * - `ELSEWHERE` — at some other address, collected on its own;
+ * - `UNKNOWN` — the sender has no usable pin, so nobody can say.
+ */
+export type PickupMode = 'START' | 'ELSEWHERE' | 'UNKNOWN';
+
+/** How a parcel code reached the app: read by the camera, or typed in by the driver. */
+export type ScanMethod = 'SCANNED' | 'KEYED';
+
+/**
+ * One stop of the route as it was last SENT to this driver, already renumbered
+ * by the server to drop orders that are no longer theirs.
+ *
+ * `status` is the order's live status, kept as a plain string so a status the
+ * app has never heard of still renders rather than failing to parse.
+ */
+export interface DriverRouteStop {
+  seq: number;
+  consignmentId: string;
+  orderNo: string;
+  status: string;
+  receiverName: string | null;
+  receiverLine1: string | null;
+  receiverCity: string | null;
+  receiverProvince: string | null;
+  receiverPhone: string | null;
+  /** Where the plan put this stop when it was sent. */
+  lat: number | null;
+  lng: number | null;
+  pickupAfter: string | null;
+  pickupBefore: string | null;
+  deliverAfter: string | null;
+  deliverBefore: string | null;
+  pickupMode: PickupMode;
+  sender: {
+    name: string | null;
+    line1: string | null;
+    city: string | null;
+    lat: number | null;
+    lng: number | null;
+  };
+  /** Labels printed for the order — piece codes run `{orderNo}-001` … this many. */
+  pieces: number;
+  clientReference: string | null;
+  /** The order's non-empty item references, each a code a parcel can be scanned by. */
+  itemCodes: string[];
+}
+
+/**
+ * The driver's planned run — only ever the last version dispatch SENT, never a
+ * draft. `null` (from `getMyRoute`) is the normal "no route" answer, not an error.
+ *
+ * A plan gates nothing: every order on it still moves through the same
+ * lifecycle as any other job.
+ */
+export interface DriverRoute {
+  id: string;
+  version: number;
+  sentAt: string | null;
+  start: { lat: number; lng: number; label: string | null };
+  end: { lat: number; lng: number; label: string | null } | null;
+  progress: { delivered: number; total: number; pickedUp: number };
+  nextSeq: number | null;
+  /** The saved road line as `[lat, lng]` pairs, or null when there is none. */
+  line: [number, number][] | null;
+  stops: DriverRouteStop[];
+}
+
+// ------------------------------------- POST /consignments/status-bulk
+
+/** One order a bulk call could not move, with the server's reason. */
+export interface BulkFailure {
+  id: string;
+  orderNo: string | null;
+  code: string;
+  message: string;
+}
+
+/**
+ * Partial success is the normal outcome, so this always arrives as a 200 and
+ * the caller reads `failed` rather than catching.
+ */
+export interface StatusBulkResult {
+  status: string;
+  updated: { id: string; orderNo: string | null }[];
+  failed: BulkFailure[];
+  counts: { requested: number; updated: number; failed: number };
+}
+
+// ------------------------------------- POST /consignments/pickup-batch
+
+/** One order handed over in a batch pickup — sent as part of a JSON string field. */
+export interface BatchOrder {
+  consignmentId: string;
+  /** Pieces counted for this order at the pickup. */
+  itemCount: number;
+  /** The code scanned (or typed) to prove this order is on the vehicle. */
+  scanCode: string;
+  scanMethod: ScanMethod;
+  note?: string;
+}
+
+/**
+ * One signature + one photo became a pickup proof on every order in
+ * `pickedUp`. `replayed` marks an order a retry of the same Idempotency-Key
+ * found already done — still a success.
+ */
+export interface PickupBatchResult {
+  batchId: string;
+  pickedUp: { id: string; orderNo: string | null; replayed: boolean }[];
+  failed: BulkFailure[];
+  counts: { requested: number; pickedUp: number; failed: number };
+}

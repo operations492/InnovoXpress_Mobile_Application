@@ -1,24 +1,29 @@
 import { File as FsFile } from 'expo-file-system';
 import { Platform } from 'react-native';
-import { api } from './client';
+import { api, ApiError } from './client';
 import { env } from '@/lib/env';
 import { demoApi } from '@/features/demo/demoApi';
 import { DOCUMENT_SLUG } from './types';
 import type { UploadFile } from '@/features/pod/capture';
 import type {
+  BatchOrder,
   ChatAttachmentLinks,
   ChatConversationsResponse,
   ChatMessage,
   ChatMessagesPage,
   DriverHistoryPage,
+  DriverRoute,
   DriverTasksResponse,
   LocationPing,
   ManualStatus,
   Me,
   OrderDocumentKind,
+  PickupBatchResult,
   PodLeg,
   Proof,
+  ScanMethod,
   ShiftResponse,
+  StatusBulkResult,
   StopDocuments,
   TaskDetail,
 } from './types';
@@ -111,6 +116,53 @@ export const changeStatus = (
         ...(note ? { note } : {}),
       });
 
+/* ----------------------------------------------------------------- route */
+
+/**
+ * The planned route dispatch last SENT me, or null when there is none.
+ *
+ * Null is the normal answer, not an error: most drivers have no route most of
+ * the time. The server never calls Google for this read, so it is safe to poll.
+ * A server from before routes existed answers 404, which means the same thing.
+ * Demo mode has no routes.
+ */
+export const getMyRoute = (): Promise<DriverRoute | null> =>
+  env.demo
+    ? Promise.resolve(null)
+    : api
+        .get<{ data: DriverRoute | null }>('/api/routes/me')
+        .then((r) => r.data ?? null)
+        .catch((e: unknown) => {
+          if (e instanceof ApiError && e.status === 404) return null;
+          throw e;
+        });
+
+/**
+ * Move several of my jobs along the same manual step at once — "Start route",
+ * "Arrived at pickup", "Start deliveries".
+ *
+ * Same four targets as `changeStatus`, and ownership is checked per order on
+ * the server. Partial success is a 200: read `failed`, do not catch it.
+ */
+export const statusBulk = (
+  consignmentIds: string[],
+  status: ManualStatus,
+  note?: string,
+): Promise<StatusBulkResult> => {
+  if (env.demo) {
+    return Promise.reject(
+      new Error('Route steps need the live server — not available in demo mode.'),
+    );
+  }
+  const n = note?.trim();
+  // The body is .strict() on the server, so nothing but these three keys.
+  return api.post<StatusBulkResult>('/api/consignments/status-bulk', {
+    consignmentIds,
+    status,
+    ...(n ? { note: n } : {}),
+  });
+};
+
 export const getProofs = (id: string): Promise<Proof[]> =>
   env.demo
     ? demoApi.getProofs(id)
@@ -178,6 +230,15 @@ export interface CaptureProofInput {
    */
   itemCount: number;
   note?: string;
+  /**
+   * The parcel code the driver scanned (or typed) before this proof — the
+   * route's "Scan to deliver" step. Optional: a proof captured without a scan
+   * sends neither field, exactly as before. A code that does not belong to the
+   * order is refused with 409 `SCAN_MISMATCH`.
+   */
+  scanCode?: string;
+  /** How `scanCode` was entered. Sent only together with a code. */
+  scanMethod?: ScanMethod;
   /**
    * Makes a retry safe. If the response to the first attempt was lost — the
    * normal outcome on a phone with one bar — replaying the same key returns the
@@ -255,6 +316,8 @@ export async function captureProof({
   signedByName,
   itemCount,
   note,
+  scanCode,
+  scanMethod,
   idempotencyKey,
   timeoutMs,
 }: CaptureProofInput) {
@@ -267,10 +330,106 @@ export async function captureProof({
   // Multipart carries strings only; the server's Zod schema coerces it back.
   form.append('itemCount', String(itemCount));
   if (note) form.append('note', note);
+  // Both or neither: the server refuses a method with no code, and an empty
+  // code fails its min(1) — so only a real code carries the pair.
+  const code = scanCode?.trim();
+  if (code) {
+    form.append('scanCode', code);
+    if (scanMethod) form.append('scanMethod', scanMethod);
+  }
 
   return api.upload<{ proof: Proof[] }>(`/api/consignments/${id}/pod/${leg.toLowerCase()}`, form, {
     headers: { 'Idempotency-Key': idempotencyKey },
     ...(timeoutMs ? { timeoutMs } : {}),
+  });
+}
+
+/**
+ * Rebuild the name and type `toFilePart` needs from a bare URI.
+ *
+ * The batch pickup is handed URIs rather than picker results — the outbox
+ * keeps durable copies, and those keep their extension for exactly this
+ * reason. The type is load-bearing (see `toFilePart`): multer drops any part
+ * not declared JPEG, PNG or WebP. A data: URL — the signature pad on web —
+ * states its own type; otherwise the extension decides, and JPEG, the camera's
+ * format, is the fallback, as in `asUploadFile`.
+ */
+function uploadFileFromUri(uri: string, base: string): UploadFile {
+  const known = (t: string | undefined) =>
+    t === 'image/png' || t === 'image/webp' || t === 'image/jpeg' ? t : undefined;
+
+  let type = known(/^data:([^;,]+)/i.exec(uri)?.[1]?.toLowerCase());
+  if (!type && !uri.startsWith('data:')) {
+    const path = uri.split(/[?#]/)[0] ?? uri;
+    const last = path.slice(path.lastIndexOf('/') + 1);
+    const dot = last.lastIndexOf('.');
+    const ext = dot >= 0 ? last.slice(dot + 1).toLowerCase() : '';
+    type = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : undefined;
+  }
+  if (!type) type = 'image/jpeg';
+
+  const ext = type === 'image/png' ? 'png' : type === 'image/webp' ? 'webp' : 'jpg';
+  return { uri, name: `${base}.${ext}`, type };
+}
+
+export interface PickupBatchInput {
+  /** The one photo of the whole handover. */
+  photoUri: string;
+  /** The shipper's one signature, PNG. */
+  signatureUri: string;
+  /** Who handed the parcels over. */
+  signedByName: string;
+  note?: string;
+  /** Every order in the handover, each with the code that was scanned for it. */
+  orders: BatchOrder[];
+}
+
+/**
+ * Pick up a whole load at the route's start with ONE signature and ONE photo.
+ *
+ * The server writes an ordinary pickup proof — and the move to PICKED_UP — for
+ * every order it accepts, all sharing these two files. Partial success is a
+ * 200: an order refused (not mine, wrong status, a code that does not match)
+ * comes back in `failed` and stays at the pickup.
+ *
+ * `idempotencyKey` is required and belongs to the handover, not the request:
+ * replaying the same key after a lost response returns the same batch, with
+ * `replayed: true` on orders already done, instead of "already picked up".
+ */
+export async function pickupBatch(
+  input: PickupBatchInput,
+  idempotencyKey: string,
+  options: { timeoutMs?: number } = {},
+): Promise<PickupBatchResult> {
+  if (env.demo) {
+    throw new Error('Route pickups need the live server — not available in demo mode.');
+  }
+
+  const form = new FormData();
+  form.append('photo', await toFilePart(uploadFileFromUri(input.photoUri, 'photo')));
+  form.append('signature', await toFilePart(uploadFileFromUri(input.signatureUri, 'signature')));
+  form.append('signedByName', input.signedByName);
+  const note = input.note?.trim();
+  if (note) form.append('note', note);
+  // Multipart carries strings only, so the list travels as JSON. Each order is
+  // rebuilt key by key because the server's schema is strict: a stray property
+  // on a caller's object would fail the whole batch.
+  form.append(
+    'orders',
+    JSON.stringify(
+      input.orders.map((o) => ({
+        consignmentId: o.consignmentId,
+        itemCount: o.itemCount,
+        scanCode: o.scanCode,
+        scanMethod: o.scanMethod,
+        ...(o.note?.trim() ? { note: o.note.trim() } : {}),
+      })),
+    ),
+  );
+
+  return api.upload<PickupBatchResult>('/api/consignments/pickup-batch', form, {
+    headers: { 'Idempotency-Key': idempotencyKey },
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   });
 }
 
