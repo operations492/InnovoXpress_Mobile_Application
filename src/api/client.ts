@@ -1,3 +1,4 @@
+import { UPGRADE_REQUIRED, markUpdateRequired, versionHeaders } from '@/lib/appUpdate';
 import { env } from '@/lib/env';
 import { supabase } from '@/lib/supabase';
 
@@ -98,6 +99,8 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
+        // The server's minimum-version gate reads these (see lib/appUpdate.ts).
+        ...versionHeaders,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         // Content-Type is set by fetch for FormData (it has to add the multipart
         // boundary); setting it by hand produces a body multer cannot parse.
@@ -107,7 +110,13 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
       body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
 
-    if (!res.ok) throw await toApiError(res);
+    if (!res.ok) {
+      const error = await toApiError(res);
+      // This build is too old for the server. Flip the app to the update screen
+      // from whichever request noticed first — screen, outbox or location task.
+      if (error.status === 426 || error.code === UPGRADE_REQUIRED) markUpdateRequired();
+      throw error;
+    }
     if (res.status === 204) return undefined as T;
 
     const text = await res.text();

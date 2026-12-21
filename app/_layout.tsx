@@ -37,10 +37,12 @@ import { ApiError, SessionExpiredError } from '@/api/client';
 import { DemoBanner } from '@/components/DemoBanner';
 import { DialogHost } from '@/components/Dialog';
 import { LocationGate } from '@/components/LocationGate';
+import { UpdateRequired } from '@/components/UpdateRequired';
 import { LoadingState } from '@/components/States';
 import { PushNotifications } from '@/features/notifications/PushNotifications';
 import { startRoutePushRefresh } from '@/features/notifications/push';
 import { startProofSync } from '@/features/pod/sync';
+import { useUpdateRequired } from '@/lib/appUpdate';
 import { env } from '@/lib/env';
 import { startQueryFocusTracking } from '@/lib/queryFocus';
 import { AuthProvider, useAuth } from '@/state/AuthProvider';
@@ -201,9 +203,26 @@ export default function RootLayout() {
           hands down.
         */}
         <DialogHost />
+
+        {/*
+          Last, so it covers everything — sign-in and dialogs included. Drawn over
+          the tree rather than instead of it, so nothing unmounts: the outbox and
+          the stored session survive until the driver has updated.
+        */}
+        <UpdateGate />
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
+}
+
+/** The update screen once any request has been refused with 426 (see lib/appUpdate). */
+function UpdateGate() {
+  const required = useUpdateRequired();
+  useEffect(() => {
+    // The splash may still be up if the very first call was the refusal.
+    if (required) void SplashScreen.hideAsync();
+  }, [required]);
+  return required ? <UpdateRequired /> : null;
 }
 
 /**

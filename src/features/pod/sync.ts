@@ -77,6 +77,8 @@ async function scheduleRetry(): Promise<void> {
  *  - **5xx** — keep. The server is having a bad minute, not refusing the data.
  *  - **401** — keep. The token expired while the app sat in a pocket; the next
  *    flush runs after a refresh.
+ *  - **426** — keep. The app is too old for the server; the queue sends once
+ *    the driver has updated.
  *  - **409** — treated as SUCCESS by the caller, not as a failure: the stop is
  *    already closed, which is the outcome we wanted.
  *  - **Any other 4xx** — permanent. The server has looked at this payload and
@@ -95,6 +97,12 @@ export function isRetryable(error: unknown): boolean {
    * they had just been told was safe.
    */
   if (error.status === 408 || error.status === 429) return true;
+  /*
+   * 426 — this build is too old for the server. Not the payload's fault: the
+   * same proof sends fine from the updated app, and the queue survives an app
+   * update. Dropping it here would lose proof the driver was told was safe.
+   */
+  if (error.status === 426) return true;
   return error.status >= 500;
 }
 
