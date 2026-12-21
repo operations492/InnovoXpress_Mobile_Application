@@ -13,7 +13,7 @@ export interface LatLng {
 }
 
 /** Used when the server does not send ARRIVAL_RADIUS_M (an older backend). */
-export const DEFAULT_ARRIVAL_RADIUS_M = 300;
+export const DEFAULT_ARRIVAL_RADIUS_M = 100;
 
 /** Never more than this, however weak the GPS fix. */
 export const MAX_ARRIVAL_M = 500;
