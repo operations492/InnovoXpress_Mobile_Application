@@ -28,7 +28,7 @@
         "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_4JIjhnWOeui6E0cy6ExeRw_XE-xMLl4",
         "EXPO_PUBLIC_LOCATION_INTERVAL_MS": "15000",
         "EXPO_PUBLIC_LOCATION_DISTANCE_M": "25",
-        "EXPO_PUBLIC_DISPATCH_PHONE": "9056740666",
+        "EXPO_PUBLIC_DISPATCH_PHONE": "+19056740666",
         "EXPO_PUBLIC_DISPATCH_EMAIL": "dispatch@innovoxpress.com"
       }
     },
@@ -47,13 +47,17 @@
         "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_4JIjhnWOeui6E0cy6ExeRw_XE-xMLl4",
         "EXPO_PUBLIC_LOCATION_INTERVAL_MS": "15000",
         "EXPO_PUBLIC_LOCATION_DISTANCE_M": "25",
-        "EXPO_PUBLIC_DISPATCH_PHONE": "9056740666",
+        "EXPO_PUBLIC_DISPATCH_PHONE": "+19056740666",
         "EXPO_PUBLIC_DISPATCH_EMAIL": "dispatch@innovoxpress.com",
         "APNS_ENV": "production"
       }
     }
   },
   "submit": {
-    "production": {}
+    "production": {
+      "ios": {
+        "ascAppId": "6843758139"
+      }
+    }
   }
 }

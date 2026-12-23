@@ -37,14 +37,14 @@ const COPY: Record<Exclude<LocationStatus, 'ready' | 'checking'>, Copy> = {
     icon: 'alert-triangle',
     title: 'Turn on location',
     body:
-      'Location is switched off on this phone. Innovo Xpress needs it to show dispatch where you are and to route the nearest job to you.',
+      'Location is switched off on this phone. InnovoXpress needs it to show dispatch where you are and to route the nearest job to you.',
     action: 'Turn on location',
   },
   denied: {
     icon: 'map-pin',
     title: 'Allow location access',
     body:
-      'Innovo Xpress shares your position with dispatch while you are working, so jobs can be routed to the nearest driver and customers can be told when you are close.',
+      'InnovoXpress shares your position with dispatch while you are working, so jobs can be routed to the nearest driver and customers can be told when you are close.',
     action: 'Allow location',
   },
   blocked: {

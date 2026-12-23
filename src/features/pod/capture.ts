@@ -74,7 +74,7 @@ function refused(what: string) {
     title: `${what} is switched off`,
     tone: 'warn',
     icon: 'lock',
-    message: `Innovo Xpress needs ${what.toLowerCase()} access to record proof for this stop.`,
+    message: `InnovoXpress needs ${what.toLowerCase()} access to record proof for this stop.`,
     actions: [
       { label: 'Open settings', style: 'primary', onPress: () => void Linking.openSettings() },
       { label: 'Not now', style: 'cancel' },

@@ -53,14 +53,72 @@ Notifications.setNotificationHandler({
  * none: the order stopped being this driver's the moment it moved, so opening it
  * would answer 403 — that tap belongs on their work list.
  *
+ * The three `route-*` kinds carry `routeId` and nothing else: the route is read
+ * from `GET /api/routes/me`, never from the push, and a tap on one lands on the
+ * Route tab (`/routes`).
+ *
  * Treat the union as open. A newer server may send a kind this build has never
  * heard of, and the tap handler falls through to the list rather than doing
  * nothing.
  */
 export interface PushData {
-  kind?: 'task-assigned' | 'tasks-assigned' | 'task-removed' | 'chat-message';
+  kind?:
+    | 'task-assigned'
+    | 'tasks-assigned'
+    | 'task-removed'
+    | 'chat-message'
+    | 'route-assigned'
+    | 'route-updated'
+    | 'route-cancelled';
   taskId?: string;
   conversationId?: string;
+  routeId?: string;
+}
+
+/** The kinds dispatch sends when it sends, resends or clears a planned route. */
+export function isRouteKind(kind: unknown): boolean {
+  return kind === 'route-assigned' || kind === 'route-updated' || kind === 'route-cancelled';
+}
+
+/**
+ * Whether a push makes the cached route (`['route']`) stale.
+ *
+ * The route kinds obviously. `task-removed` and `tasks-assigned` too: an order
+ * unassigned or swapped away is auto-dropped from the plan on the server, and a
+ * bulk assign usually comes just before the route is sent, so both change what
+ * `GET /api/routes/me` answers.
+ */
+export function touchesRoute(kind: unknown): boolean {
+  return isRouteKind(kind) || kind === 'task-removed' || kind === 'tasks-assigned';
+}
+
+/**
+ * Refresh the route when a push says it changed.
+ *
+ * Its own pair of listeners beside the ones in `PushNotifications.tsx`, which
+ * keep doing exactly what they did (refresh `['tasks']`, open the right screen;
+ * a route kind already opens `/routes` there). This only adds the route
+ * refresh, for a foreground arrival and for a tap alike. Returns the teardown,
+ * like `startProofSync`, so a root `useEffect` can own it.
+ */
+export function startRoutePushRefresh(onStale: () => void): () => void {
+  // Web has no push — see the note in PushNotifications.tsx.
+  if (env.demo || Platform.OS === 'web') return () => undefined;
+
+  const dataOf = (notification: Notifications.Notification) =>
+    (notification.request.content.data ?? {}) as PushData;
+
+  const received = Notifications.addNotificationReceivedListener((notification) => {
+    if (touchesRoute(dataOf(notification).kind)) onStale();
+  });
+  const tapped = Notifications.addNotificationResponseReceivedListener((response) => {
+    if (touchesRoute(dataOf(response.notification).kind)) onStale();
+  });
+
+  return () => {
+    received.remove();
+    tapped.remove();
+  };
 }
 
 /**

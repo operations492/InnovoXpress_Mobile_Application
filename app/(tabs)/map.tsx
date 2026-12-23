@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -6,20 +6,25 @@ import { useQueries } from '@tanstack/react-query';
 import {
   MapView,
   Marker,
+  Polyline,
   PROVIDER_DEFAULT,
   type MapViewHandle,
   type Region,
 } from '@/components/maps';
 
 import { getTask } from '@/api/endpoints';
-import type { TaskDetail } from '@/api/types';
+import type { DriverRouteStop, TaskDetail } from '@/api/types';
 import { Icon } from '@/components/Icon';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Display, Tiny } from '@/components/Text';
+import { useMyRoute } from '@/features/route/queries';
+import { nextStop, pickupList, routeOrderIds } from '@/features/route/routeRun';
 import { isPickupDone, STATUS_LABELS } from '@/features/tasks/statusFlow';
 import { keys, useMyTasks } from '@/features/tasks/queries';
 import { useNow } from '@/lib/clock';
 import { formatWindow } from '@/lib/format';
+import { openNavigation } from '@/lib/navigate';
+import { topBar } from '@/theme/bars';
 import { color, font, radius, shadow } from '@/theme/tokens';
 
 /**
@@ -40,6 +45,18 @@ import { color, font, radius, shadow } from '@/theme/tokens';
  * of every job. Before the pickup proof that is the sender; after it, the
  * receiver. Drawing both would double the pins and put half of them at places
  * the driver has already been or has no reason to visit yet.
+ *
+ * ## Route mode
+ *
+ * When dispatch has SENT the driver a planned route, its orders leave the
+ * one-pin-per-job layer and are drawn as the route instead: the shared pickup as
+ * a "P" pin, one pin per drop numbered with its place in the sequence (done
+ * grey, the next one highlighted, the rest in the delivery colour), and the
+ * saved road line — or, when the plan has none, dashed straight segments in
+ * sequence order, dashed because they are not roads. Every other job keeps its
+ * usual pin, and so does a route order collected away from the shared pickup
+ * until it is on board — the route layer has no pin for its sender. The sequence is a suggestion, so nothing here stops a driver from
+ * opening any stop.
  */
 
 /**
@@ -92,6 +109,32 @@ interface Stop {
   coordinate: { latitude: number; longitude: number };
 }
 
+/** Route pins: done recedes, the next stop stands out, the rest read as drops. */
+const ROUTE_PIN = {
+  done: color.muted,
+  next: color.primary,
+  rest: KIND.drop.color,
+} as const;
+
+type RouteState = keyof typeof ROUTE_PIN;
+
+/** Statuses before the pickup proof — the goods are still at the sender. */
+const NOT_COLLECTED: ReadonlySet<string> = new Set([
+  'ASSIGNED',
+  'EN_ROUTE_TO_PICKUP',
+  'AT_PICKUP',
+]);
+
+interface RoutePin {
+  stop: DriverRouteStop;
+  state: RouteState;
+  coordinate: { latitude: number; longitude: number };
+}
+
+function statusLabel(status: string): string {
+  return STATUS_LABELS[status as TaskDetail['status']] ?? status;
+}
+
 export default function MapScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -111,8 +154,34 @@ export default function MapScreen() {
 
   const { data: tasks, isLoading: listLoading, isError, error, refetch } = useMyTasks(false);
 
+  // Route mode only when a sent route actually has stops; a failed route read
+  // simply leaves the map as it always was.
+  const { data: myRoute, isLoading: routeLoading } = useMyRoute();
+  const route = myRoute && myRoute.stops.length > 0 ? myRoute : null;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Route orders are drawn by the route layer, so they get no job pin — and no
+  // detail read either, which on a 25-drop route is most of the fan-out. The
+  // exception is an order collected somewhere other than the route's shared
+  // pickup (ELSEWHERE) that is not on board yet: the route layer has no pin for
+  // its sender, so it keeps its usual "Collect from" job pin until picked up.
+  const routeIds = useMemo(() => {
+    if (!route) return new Set<string>();
+    const ids = routeOrderIds(route);
+    for (const s of route.stops) {
+      if (s.pickupMode === 'ELSEWHERE' && NOT_COLLECTED.has(s.status)) {
+        ids.delete(s.consignmentId);
+      }
+    }
+    return ids;
+  }, [route]);
+  const jobTasks = useMemo(
+    () => (tasks ?? []).filter((t) => !routeIds.has(t.id)),
+    [tasks, routeIds],
+  );
+
   const details = useQueries({
-    queries: (tasks ?? []).map((t) => ({
+    queries: jobTasks.map((t) => ({
       queryKey: keys.task(t.id),
       queryFn: () => getTask(t.id),
       staleTime: 60_000,
@@ -162,12 +231,64 @@ export default function MapScreen() {
     [stops],
   );
 
+  /** The route's shared pickup, when its coordinate is usable. */
+  const routeStart = useMemo(() => {
+    if (!route || !Number.isFinite(route.start.lat) || !Number.isFinite(route.start.lng)) {
+      return null;
+    }
+    return { latitude: route.start.lat, longitude: route.start.lng };
+  }, [route]);
+
+  /** One pin per route drop that has a coordinate, in sequence order. */
+  const routePins = useMemo<RoutePin[]>(() => {
+    if (!route) return [];
+    const nextId = nextStop(route)?.consignmentId ?? null;
+    return [...route.stops]
+      .sort((a, b) => a.seq - b.seq)
+      .map((stop): RoutePin | null => {
+        if (stop.lat == null || stop.lng == null) return null;
+        return {
+          stop,
+          state:
+            stop.status === 'DELIVERED' ? 'done' : stop.consignmentId === nextId ? 'next' : 'rest',
+          coordinate: { latitude: stop.lat, longitude: stop.lng },
+        };
+      })
+      .filter((p): p is RoutePin => p !== null);
+  }, [route]);
+
+  /**
+   * The saved road line when the plan has one (`[lat, lng]` pairs, as the
+   * backend stores it), else straight segments start → drops in sequence.
+   */
+  const routePath = useMemo(() => {
+    if (!route) return null;
+    if (route.line && route.line.length >= 2) {
+      return {
+        road: true,
+        coordinates: route.line.map(([lat, lng]) => ({ latitude: lat, longitude: lng })),
+      };
+    }
+    const coordinates = [
+      ...(routeStart ? [routeStart] : []),
+      ...routePins.map((p) => p.coordinate),
+    ];
+    return coordinates.length >= 2 ? { road: false, coordinates } : null;
+  }, [route, routeStart, routePins]);
+
+  const selected = routePins.find((p) => p.stop.consignmentId === selectedId) ?? null;
+
   /** Frames every stop. Recomputed from the stops so "Show all" always fits them. */
   const region = useMemo<Region | null>(() => {
-    if (stops.length === 0) return null;
+    const points = [
+      ...stops.map((s) => s.coordinate),
+      ...(routeStart ? [routeStart] : []),
+      ...routePins.map((p) => p.coordinate),
+    ];
+    if (points.length === 0) return null;
 
-    const lats = stops.map((s) => s.coordinate.latitude);
-    const lngs = stops.map((s) => s.coordinate.longitude);
+    const lats = points.map((p) => p.latitude);
+    const lngs = points.map((p) => p.longitude);
     const minLat = Math.min(...lats);
     const maxLat = Math.max(...lats);
     const minLng = Math.min(...lngs);
@@ -181,18 +302,40 @@ export default function MapScreen() {
       latitudeDelta: Math.max((maxLat - minLat) * 1.5, 0.03),
       longitudeDelta: Math.max((maxLng - minLng) * 1.5, 0.03),
     };
-  }, [stops]);
+  }, [stops, routeStart, routePins]);
+
+  /*
+   * `initialRegion` only applies on mount, so a route that arrives after the map
+   * is already up (or a new route replacing the old one) is framed once here.
+   * Refetches of the same route never move the map under the driver.
+   */
+  const framedRouteId = useRef<string | null>(null);
+  useEffect(() => {
+    if (!route || !region || framedRouteId.current === route.id) return;
+    framedRouteId.current = route.id;
+    mapRef.current?.animateToRegion(region, 350);
+  }, [route, region]);
 
   const header = (
-    <View style={[styles.head, { paddingTop: insets.top + 8 }]}>
-      <Display style={styles.title}>My run</Display>
+    <View style={[topBar.bar, styles.head, { paddingTop: insets.top + 8 }]}>
+      <Display style={topBar.title}>My run</Display>
       {/*
         Counted in the two words that mean something on arrival, rather than "5
         stops with map pins" — which tells a driver nothing they can act on.
       */}
       <View style={styles.legend}>
-        <LegendChip kind="pick" count={counts.pick} />
-        <LegendChip kind="drop" count={counts.drop} />
+        {!route || counts.pick > 0 ? <LegendChip kind="pick" count={counts.pick} /> : null}
+        {!route || counts.drop > 0 ? <LegendChip kind="drop" count={counts.drop} /> : null}
+        {route ? (
+          <View style={[styles.chip, styles.routeChip]}>
+            <View style={[styles.chipPin, { backgroundColor: ROUTE_PIN.next }]}>
+              <Icon name="truck" size={11} color={color.onPrimary} />
+            </View>
+            <Tiny style={styles.routeChipText} numberOfLines={1}>
+              Route · {route.progress.delivered} of {route.progress.total} delivered
+            </Tiny>
+          </View>
+        ) : null}
         {counts.late > 0 ? (
           <View style={[styles.chip, styles.lateChip]}>
             <Icon name="alert-triangle" size={12} color={color.warn} />
@@ -214,7 +357,7 @@ export default function MapScreen() {
     );
   }
 
-  if (loading && stops.length === 0) {
+  if ((loading || routeLoading) && stops.length === 0 && !route) {
     return (
       <View style={styles.screen}>
         {header}
@@ -252,6 +395,45 @@ export default function MapScreen() {
         showsUserLocation
         showsMyLocationButton
       >
+        {/* The route line first, so every pin sits on top of it. */}
+        {routePath ? (
+          <Polyline
+            coordinates={routePath.coordinates}
+            strokeColor={color.primary}
+            strokeWidth={routePath.road ? 4 : 3}
+            // Dashed only when it is the straight-line fallback: solid would
+            // imply a road that is not there.
+            lineDashPattern={routePath.road ? undefined : [8, 8]}
+          />
+        ) : null}
+        {route && routeStart ? (
+          <Marker
+            key="route-start"
+            coordinate={routeStart}
+            label={KIND.pick.label}
+            pinColor={KIND.pick.color}
+            title={route.start.label ? `Pickup · ${route.start.label}` : 'Pickup'}
+            // Counts only the orders collected HERE; one picked up elsewhere
+            // keeps its own "Collect from" pin.
+            description={`Route pickup · ${pickupList(route).length} orders`}
+          />
+        ) : null}
+        {/*
+          A route pin selects its stop on the first tap (`onPress`); the callout
+          does the same, so a tap that lands on the popup is not lost.
+        */}
+        {routePins.map((pin) => (
+          <Marker
+            key={`route-${pin.stop.consignmentId}`}
+            coordinate={pin.coordinate}
+            label={String(pin.stop.seq)}
+            pinColor={ROUTE_PIN[pin.state]}
+            title={`${pin.stop.seq}. ${pin.stop.receiverName ?? pin.stop.orderNo}`}
+            description={`${pin.stop.orderNo} · ${statusLabel(pin.stop.status)}`}
+            onPress={() => setSelectedId(pin.stop.consignmentId)}
+            onCalloutPress={() => setSelectedId(pin.stop.consignmentId)}
+          />
+        ))}
         {stops.map((stop) => {
           const kind = KIND[stop.kind];
           return (
@@ -290,27 +472,58 @@ export default function MapScreen() {
           <Tiny style={styles.showAllText}>Show all</Tiny>
         </Pressable>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.strip}
-          style={styles.stripWrap}
-        >
-          {stops.map((stop) => (
-            <StopCard
-              key={stop.id}
-              stop={stop}
-              width={cardWidth}
-              onLocate={() =>
-                mapRef.current?.animateToRegion(
-                  { ...stop.coordinate, latitudeDelta: 0.01, longitudeDelta: 0.01 },
-                  350,
-                )
-              }
-              onOpen={() => router.push(`/task/${stop.id}`)}
-            />
-          ))}
-        </ScrollView>
+        {/*
+          A selected route stop takes the place of the job strip until it is
+          closed, so the overlay never stacks two rows of cards over the map.
+        */}
+        {selected ? (
+          <RouteStopCard
+            stop={selected.stop}
+            state={selected.state}
+            onClose={() => setSelectedId(null)}
+            onNavigate={() =>
+              void openNavigation({
+                lat: selected.stop.lat,
+                lng: selected.stop.lng,
+                address: [
+                  selected.stop.receiverLine1,
+                  selected.stop.receiverCity,
+                  selected.stop.receiverProvince,
+                ]
+                  .filter(Boolean)
+                  .join(', '),
+                label: selected.stop.receiverName ?? selected.stop.orderNo,
+              })
+            }
+            onOpen={() => router.push(`/task/${selected.stop.consignmentId}`)}
+          />
+        ) : stops.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.strip}
+            style={styles.stripWrap}
+          >
+            {stops.map((stop) => (
+              <StopCard
+                key={stop.id}
+                stop={stop}
+                width={cardWidth}
+                onLocate={() =>
+                  mapRef.current?.animateToRegion(
+                    {
+                      ...stop.coordinate,
+                      latitudeDelta: 0.01,
+                      longitudeDelta: 0.01,
+                    },
+                    350,
+                  )
+                }
+                onOpen={() => router.push(`/task/${stop.id}`)}
+              />
+            ))}
+          </ScrollView>
+        ) : null}
       </View>
     </View>
   );
@@ -389,11 +602,7 @@ function StopCard({
         </Tiny>
 
         <View style={styles.cardFoot}>
-          <Icon
-            name="clock"
-            size={12}
-            color={stop.late ? color.warn : color.muted}
-          />
+          <Icon name="clock" size={12} color={stop.late ? color.warn : color.muted} />
           <Tiny style={[styles.cardWindow, stop.late ? styles.cardLate : null]} numberOfLines={1}>
             {stop.late ? 'Late · ' : ''}
             {stop.window}
@@ -415,22 +624,126 @@ function StopCard({
   );
 }
 
+/**
+ * The route stop the driver tapped on the map.
+ *
+ * Two plain buttons rather than a whole-card press: Navigate hands off to the
+ * maps app, Open goes to the job, and a driver should never get one when they
+ * meant the other.
+ */
+function RouteStopCard({
+  stop,
+  state,
+  onClose,
+  onNavigate,
+  onOpen,
+}: {
+  stop: DriverRouteStop;
+  state: RouteState;
+  onClose: () => void;
+  onNavigate: () => void;
+  onOpen: () => void;
+}) {
+  const name = stop.receiverName ?? stop.orderNo;
+  const line = [stop.receiverLine1, stop.receiverCity].filter(Boolean).join(', ');
+  // Either bound alone is still worth showing ("By 14:00"); formatWindow words it.
+  const slot =
+    stop.deliverAfter || stop.deliverBefore
+      ? formatWindow(stop.deliverAfter, stop.deliverBefore)
+      : null;
+  const heading =
+    state === 'next' ? 'NEXT STOP' : state === 'done' ? 'DELIVERED' : `STOP ${stop.seq}`;
+
+  return (
+    <View style={[styles.card, styles.routeCard]}>
+      <View style={styles.cardBody}>
+        <View style={styles.cardHead}>
+          <View style={[styles.cardPin, { backgroundColor: ROUTE_PIN[state] }]}>
+            <Tiny style={styles.cardPinText} maxFontSizeMultiplier={1}>
+              {stop.seq}
+            </Tiny>
+          </View>
+          <Tiny
+            style={[styles.cardVerb, { color: state === 'done' ? color.muted : color.primary }]}
+            numberOfLines={1}
+          >
+            {heading}
+          </Tiny>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close this stop"
+            onPress={onClose}
+            hitSlop={10}
+          >
+            <Icon name="x" size={16} color={color.muted} />
+          </Pressable>
+        </View>
+
+        <Body style={styles.cardName} numberOfLines={1}>
+          {name}
+        </Body>
+        {line ? (
+          <Tiny style={styles.cardLine} numberOfLines={1}>
+            {line}
+          </Tiny>
+        ) : null}
+        <Tiny style={styles.cardLine} numberOfLines={1}>
+          {stop.orderNo} · {statusLabel(stop.status)}
+        </Tiny>
+
+        {slot ? (
+          <View style={styles.cardFoot}>
+            <Icon name="clock" size={12} color={color.muted} />
+            <Tiny style={styles.cardWindow} numberOfLines={1}>
+              {slot}
+            </Tiny>
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.routeActions}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Navigate to ${name}`}
+          onPress={onNavigate}
+          style={({ pressed }) => [styles.routeAction, pressed ? styles.cardPressed : null]}
+          hitSlop={4}
+        >
+          <Icon name="navigation" size={14} color={color.primary} />
+          <Tiny style={styles.locateText}>Navigate</Tiny>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${stop.orderNo}`}
+          onPress={onOpen}
+          style={({ pressed }) => [
+            styles.routeAction,
+            styles.routeActionSplit,
+            pressed ? styles.cardPressed : null,
+          ]}
+          hitSlop={4}
+        >
+          <Icon name="arrow-right" size={14} color={color.primary} />
+          <Tiny style={styles.locateText}>Open</Tiny>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
-  head: {
-    paddingHorizontal: 18,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
-    gap: 8,
-  },
-  title: { fontSize: 20 },
+  head: { gap: 8 },
 
   // `flexWrap` is the whole responsiveness story here: three chips fit a modern
   // phone, wrap to a second line on a small one or with the OS text size raised,
   // and never push the row past the edge.
-  legend: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 7 },
+  legend: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -455,11 +768,24 @@ const styles = StyleSheet.create({
     // circle — the glyph inside is capped to match.
     flexShrink: 0,
   },
-  chipPinText: { color: color.onPrimary, fontFamily: font.extrabold, fontSize: 10, lineHeight: 12 },
+  chipPinText: {
+    color: color.onPrimary,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    lineHeight: 12,
+  },
   chipText: { fontSize: 12, fontFamily: font.bold, flexShrink: 1 },
 
   lateChip: { backgroundColor: color.warnSoft, paddingLeft: 9 },
-  lateChipText: { color: color.warn, fontFamily: font.bold, fontSize: 12, flexShrink: 1 },
+  lateChipText: {
+    color: color.warn,
+    fontFamily: font.bold,
+    fontSize: 12,
+    flexShrink: 1,
+  },
+
+  routeChip: { backgroundColor: color.primarySoft },
+  routeChipText: { color: color.primary, fontFamily: font.bold, fontSize: 12, flexShrink: 1 },
 
   map: { flex: 1 },
 
@@ -495,7 +821,12 @@ const styles = StyleSheet.create({
   },
   cardBody: { padding: 12, gap: 2 },
   cardPressed: { backgroundColor: color.surfaceSoft },
-  cardHead: { flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 3 },
+  cardHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginBottom: 3,
+  },
   cardPin: {
     width: 20,
     height: 20,
@@ -504,12 +835,32 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cardPinText: { color: color.onPrimary, fontFamily: font.extrabold, fontSize: 10, lineHeight: 12 },
-  cardVerb: { flex: 1, fontFamily: font.extrabold, fontSize: 10, letterSpacing: 0.6 },
+  cardPinText: {
+    color: color.onPrimary,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    lineHeight: 12,
+  },
+  cardVerb: {
+    flex: 1,
+    fontFamily: font.extrabold,
+    fontSize: 10,
+    letterSpacing: 0.6,
+  },
   cardName: { fontFamily: font.semibold, fontSize: 14.5, color: color.ink },
   cardLine: { fontSize: 11.5, color: color.muted },
-  cardFoot: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 5 },
-  cardWindow: { flex: 1, fontFamily: font.mono, fontSize: 10.5, color: color.muted },
+  cardFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 5,
+  },
+  cardWindow: {
+    flex: 1,
+    fontFamily: font.mono,
+    fontSize: 10.5,
+    color: color.muted,
+  },
   cardLate: { color: color.warn, fontFamily: font.monoBold },
 
   locate: {
@@ -523,4 +874,22 @@ const styles = StyleSheet.create({
     backgroundColor: color.primarySoft,
   },
   locateText: { fontFamily: font.bold, fontSize: 11.5, color: color.primary },
+
+  // Full width under the map, like the strip it stands in for.
+  routeCard: { marginHorizontal: 14, marginBottom: 12 },
+  routeActions: {
+    flexDirection: 'row',
+    borderTopWidth: 1,
+    borderTopColor: color.line2,
+    backgroundColor: color.primarySoft,
+  },
+  routeAction: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+  },
+  routeActionSplit: { borderLeftWidth: 1, borderLeftColor: color.line2 },
 });

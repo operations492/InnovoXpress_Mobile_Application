@@ -10,6 +10,7 @@ import { useConversations } from '@/features/chat/queries';
 import { useChatInbox } from '@/features/chat/realtime';
 import { useMe } from '@/features/tasks/queries';
 import { formatEventStamp, initials } from '@/lib/format';
+import { topBar } from '@/theme/bars';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -39,9 +40,9 @@ export default function ChatListScreen() {
 
   return (
     <View style={styles.screen}>
-      <View style={[styles.header, { paddingTop: insets.top + 10 }]}>
-        <Display style={styles.title}>Messages</Display>
-        <Small style={styles.subtitle}>
+      <View style={[topBar.bar, { paddingTop: insets.top + 8 }]}>
+        <Display style={topBar.title}>Messages</Display>
+        <Small style={topBar.subtitle}>
           {data?.meta.totalUnread
             ? `${data.meta.totalUnread} unread`
             : 'Dispatch will message you here'}
@@ -77,7 +78,12 @@ export default function ChatListScreen() {
                   key={c.id}
                   accessibilityRole="button"
                   accessibilityLabel={`${c.name}${c.unreadCount ? `, ${c.unreadCount} unread` : ''}`}
-                  onPress={() => router.push({ pathname: '/chat/[id]', params: { id: c.id } })}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/chat/[id]',
+                      params: { id: c.id },
+                    })
+                  }
                   style={({ pressed }) => [
                     styles.row,
                     i === conversations.length - 1 ? styles.rowLast : null,
@@ -97,9 +103,7 @@ export default function ChatListScreen() {
                         {c.name}
                       </Body>
                       {c.lastMessageAt ? (
-                        <Tiny
-                          style={[styles.when, c.unreadCount > 0 ? styles.whenUnread : null]}
-                        >
+                        <Tiny style={[styles.when, c.unreadCount > 0 ? styles.whenUnread : null]}>
                           {formatEventStamp(c.lastMessageAt)}
                         </Tiny>
                       ) : null}
@@ -150,15 +154,6 @@ function previewOf(
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
-  header: {
-    paddingHorizontal: 14,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
-  },
-  title: { fontSize: 22 },
-  subtitle: { color: color.muted, marginTop: 2 },
 
   list: { padding: 14, flexGrow: 1 },
   card: { padding: 0, overflow: 'hidden' },

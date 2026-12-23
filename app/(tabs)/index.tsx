@@ -22,11 +22,14 @@ import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { TaskCard } from '@/components/TaskCard';
 import { Tiny } from '@/components/Text';
 import { usePendingProofIds } from '@/features/pod/usePendingProof';
+import { useMyRoute } from '@/features/route/queries';
+import { routeOrderIds } from '@/features/route/routeRun';
 import { filterTasks, isFiltering, type DueFilter } from '@/features/tasks/filter';
 import { useMyHistory, useMyTasks } from '@/features/tasks/queries';
 import { isPickupDone } from '@/features/tasks/statusFlow';
 import { useNow } from '@/lib/clock';
 import { useShift } from '@/state/ShiftProvider';
+import { topBar } from '@/theme/bars';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -71,6 +74,9 @@ const OFF_SHIFT_GRACE_MS = 20_000;
 
 /** The company wordmark, 385x72. */
 const LOGO = require('../../assets/logo.png');
+
+/** Shared "no route" value, so the lanes memo is not invalidated by a fresh empty set. */
+const NO_ROUTE_IDS: ReadonlySet<string> = new Set<string>();
 
 export default function TasksScreen() {
   const router = useRouter();
@@ -125,6 +131,19 @@ export default function TasksScreen() {
   // Jobs whose proof is captured but still on the phone — the card says so.
   const queuedIds = usePendingProofIds();
 
+  /*
+   * The planned route dispatch sent, if any. Its orders live on the Route
+   * tab, in route order, so they are taken out of the Active and Carrying
+   * lanes rather than shown twice. With no route (or an empty one) the set is
+   * empty and the screen is exactly what it was.
+   */
+  const myRoute = useMyRoute();
+  const route = myRoute.data;
+  const routeIds = useMemo<ReadonlySet<string>>(
+    () => (route && route.stops.length > 0 ? routeOrderIds(route) : NO_ROUTE_IDS),
+    [route],
+  );
+
   const lanes = useMemo(() => {
     /*
      * Most recently touched first, in every lane.
@@ -145,11 +164,16 @@ export default function TasksScreen() {
     // Live work only now — the server no longer sends delivered jobs on this
     // request, so there is nothing to filter out. The guard stays as a cheap
     // assertion of that contract rather than as working logic.
-    const active = [...(data ?? [])]
+    const live = [...(data ?? [])]
       .sort((a, b) => at(b.updatedAt) - at(a.updatedAt))
       .filter((t) => t.status !== 'DELIVERED');
+    // Route orders are listed on the Route tab, not here — except while
+    // searching (see `filtered`). With no route this is `live` unchanged.
+    const active = routeIds.size > 0 ? live.filter((t) => !routeIds.has(t.id)) : live;
 
     return {
+      /** Every live job, route orders included — what a search looks through. */
+      live,
       active,
       /*
        * What is physically in the van: picked up, not yet delivered.
@@ -170,7 +194,7 @@ export default function TasksScreen() {
        */
       completed: history.data?.pages.flatMap((p) => p.data) ?? [],
     };
-  }, [data, history.data]);
+  }, [data, history.data, routeIds]);
 
   const onHistory = lane === 'completed';
 
@@ -192,14 +216,22 @@ export default function TasksScreen() {
    * Every lane is filtered rather than only the visible one, because the chip
    * counts above read from this and have to agree with what tapping them shows.
    */
-  const filtered = useMemo(
-    () => ({
-      active: filterTasks(lanes.active, deferredQuery, due, now),
-      carrying: filterTasks(lanes.carrying, deferredQuery, due, now),
+  const filtered = useMemo(() => {
+    /*
+     * A search looks through every live job, route orders included. They are
+     * left out of the idle lanes only because the Route tab lists them;
+     * leaving them out of a search too would answer "no job matches" for an
+     * order that is live and assigned, just sitting in the route.
+     */
+    const searching = isFiltering(deferredQuery, due);
+    const base = searching ? lanes.live : lanes.active;
+    const carrying = searching ? base.filter((t) => isPickupDone(t.status)) : lanes.carrying;
+    return {
+      active: filterTasks(base, deferredQuery, due, now),
+      carrying: filterTasks(carrying, deferredQuery, due, now),
       completed: filterTasks(lanes.completed, deferredQuery, due, now),
-    }),
-    [lanes, deferredQuery, due, now],
-  );
+    };
+  }, [lanes, deferredQuery, due, now]);
 
   const list = filtered[lane];
   const filtering = isFiltering(deferredQuery, due);
@@ -223,6 +255,13 @@ export default function TasksScreen() {
   );
   const hasMore = onHistory ? history.hasNextPage : visible < list.length;
   const loadingMore = onHistory && history.isFetchingNextPage;
+
+  /*
+   * Live jobs held back from the lanes because they are on the route. An empty
+   * lane then points at the Route tab rather than claiming the driver has
+   * nothing left. With no route this is always false.
+   */
+  const onRoute = lanes.live.length > lanes.active.length;
 
   const loadMore = useCallback(() => {
     if (!hasMore) return;
@@ -337,7 +376,7 @@ export default function TasksScreen() {
    * and shunt the list.
    */
   const header = (
-    <View style={[styles.bar, { paddingTop: insets.top + 6 }]}>
+    <View style={[topBar.bar, styles.bar, { paddingTop: insets.top + 8 }]}>
       <View style={styles.slot}>
         {showSearch ? (
           <>
@@ -365,7 +404,7 @@ export default function TasksScreen() {
               style={styles.logo}
               resizeMode="contain"
               accessibilityRole="image"
-              accessibilityLabel="Innovo Xpress"
+              accessibilityLabel="InnovoXpress"
             />
             <View style={styles.spacer} />
             <Pressable
@@ -437,9 +476,7 @@ export default function TasksScreen() {
          * see", so it switches to the matches actually found.
          */
         const count =
-          item.id === 'completed' && !filtering
-            ? completedTotal
-            : filtered[item.id].length;
+          item.id === 'completed' && !filtering ? completedTotal : filtered[item.id].length;
 
         return (
           <Pressable
@@ -464,7 +501,6 @@ export default function TasksScreen() {
           </Pressable>
         );
       })}
-
     </ScrollView>
   );
 
@@ -520,8 +556,8 @@ export default function TasksScreen() {
         <View style={styles.notice}>
           <Icon name="wifi-off" size={15} color={color.warn} />
           <Tiny style={styles.noticeText}>
-            Dispatch has not confirmed your shift — they cannot assign you new work yet. It
-            starts by itself once the app can reach the server.
+            Dispatch has not confirmed your shift — they cannot assign you new work yet. It starts
+            by itself once the app can reach the server.
           </Tiny>
         </View>
       ) : null}
@@ -574,7 +610,11 @@ export default function TasksScreen() {
         refreshControl={
           <RefreshControl
             refreshing={isRefetching}
-            onRefresh={() => void refetch()}
+            onRefresh={() => {
+              void refetch();
+              // A route dispatch just sent moves its orders out of the lanes on the same pull.
+              void myRoute.refetch();
+            }}
             tintColor={color.primary}
             colors={[color.primary]}
           />
@@ -595,7 +635,7 @@ export default function TasksScreen() {
               onClear={clearFilters}
             />
           ) : (
-            <LaneEmpty lane={lane} />
+            <LaneEmpty lane={lane} onRoute={onRoute} />
           )
         }
       />
@@ -789,7 +829,25 @@ function NoMatches({
  * Each lane is empty for a different reason, and saying which is the difference
  * between "you are done" and "something is broken".
  */
-function LaneEmpty({ lane }: { lane: Lane }) {
+function LaneEmpty({ lane, onRoute }: { lane: Lane; onRoute: boolean }) {
+  /*
+   * Route orders are kept out of Active and Carrying, so an empty lane may only
+   * mean the work is on the Route tab — say that rather than "all done".
+   */
+  if (onRoute && lane !== 'completed') {
+    return (
+      <EmptyState
+        icon="truck"
+        title="Your route is on the Route tab"
+        message={
+          lane === 'carrying'
+            ? 'Route parcels you have picked up are tracked there. Others appear here the moment you capture their pickup proof.'
+            : 'Its stops are listed there, in order. Jobs outside the route appear here as soon as dispatch assigns them.'
+        }
+      />
+    );
+  }
+
   if (lane === 'carrying') {
     return (
       <EmptyState
@@ -821,34 +879,28 @@ function LaneEmpty({ lane }: { lane: Lane }) {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },
+  // The navy, padding and rounded foot come from `topBar.bar`.
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
     paddingHorizontal: 16,
-    paddingBottom: 12,
-    backgroundColor: color.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: color.line,
   },
   // Fixed height, occupied or not, so the bar is the same size on every lane.
   // `gap` separates the search field from the filter button; the height is
   // fixed so the bar cannot resize with its contents.
-  slot: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, height: 40 },
+  slot: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    height: 40,
+  },
   // 26pt tall keeps the wordmark's 385:72 ratio at ~139pt wide.
   logo: { height: 26, width: 139 },
   spacer: { flex: 1 },
   // Same footprint as FilterButton, so the two read as a pair.
-  iconButton: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: color.surfaceSoft,
-    borderWidth: 1,
-    borderColor: color.line,
-  },
+  iconButton: topBar.iconButton,
   pressed: { opacity: 0.7 },
 
   /*
@@ -884,13 +936,20 @@ const styles = StyleSheet.create({
   },
   // Soft tint rather than a solid fill: three chips in full brand colour would
   // outshout the cards underneath, which are the actual content.
-  chipOn: { backgroundColor: color.primarySoft, borderColor: color.primaryBorder },
+  chipOn: {
+    backgroundColor: color.primarySoft,
+    borderColor: color.primaryBorder,
+  },
   chipPressed: { backgroundColor: color.surfaceSoft },
   chipLabel: { fontSize: 12.5, color: color.body, fontFamily: font.semibold },
   chipLabelOn: { color: color.primary, fontFamily: font.bold },
   // The count sits in the chip as text, not in a badge of its own. At this size
   // a nested pill is two borders and a background for two digits.
-  chipCount: { fontSize: 11.5, color: color.muted, fontFamily: font.monoMedium },
+  chipCount: {
+    fontSize: 11.5,
+    color: color.muted,
+    fontFamily: font.monoMedium,
+  },
   chipCountOn: { color: color.primary },
 
   notice: {
@@ -903,7 +962,12 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     backgroundColor: color.warnSoft,
   },
-  noticeText: { flex: 1, color: color.warn, fontFamily: font.medium, lineHeight: 17 },
+  noticeText: {
+    flex: 1,
+    color: color.warn,
+    fontFamily: font.medium,
+    lineHeight: 17,
+  },
 
   list: { padding: 14 },
   listEmpty: { flexGrow: 1 },
@@ -912,7 +976,13 @@ const styles = StyleSheet.create({
   // The empty state centres itself in the available space; the button sits
   // under it rather than inside it, so `EmptyState` stays the plain thing every
   // other screen uses.
-  noMatch: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 4, paddingBottom: 24 },
+  noMatch: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 4,
+    paddingBottom: 24,
+  },
 
   footer: { alignItems: 'center', gap: 7, paddingTop: 18, paddingBottom: 4 },
   footerText: { fontFamily: font.mono, fontSize: 11, color: color.muted },

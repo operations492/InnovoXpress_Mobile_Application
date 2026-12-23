@@ -28,7 +28,12 @@ import { Body, SectionLabel, Tiny } from './Text';
  * one value with three states. Two independent-looking switches where turning
  * one on turns the other off is a worse lie than the extra row costs.
  */
-const OPTIONS: { id: DueFilter; label: string; hint: string; icon: IconName }[] = [
+const OPTIONS: {
+  id: DueFilter;
+  label: string;
+  hint: string;
+  icon: IconName;
+}[] = [
   {
     id: 'all',
     label: 'All jobs',
@@ -38,7 +43,7 @@ const OPTIONS: { id: DueFilter; label: string; hint: string; icon: IconName }[] 
   {
     id: 'today',
     label: 'Due today',
-    hint: 'Has to be done by tonight — includes anything already late',
+    hint: 'Delivery deadline is today',
     icon: 'clock',
   },
   {
@@ -124,10 +129,7 @@ export function TaskFilterSheet({
         onPress={onClose}
       />
 
-      <View
-        accessibilityViewIsModal
-        style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}
-      >
+      <View accessibilityViewIsModal style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}>
         {/* The grab handle is decoration — the backdrop and back button dismiss. */}
         <View style={styles.handle} />
 
@@ -151,11 +153,7 @@ export function TaskFilterSheet({
               style={({ pressed }) => [styles.row, pressed ? styles.rowPressed : null]}
             >
               <View style={[styles.rowIcon, selected ? styles.rowIconOn : null]}>
-                <Icon
-                  name={option.icon}
-                  size={15}
-                  color={selected ? color.warn : color.muted}
-                />
+                <Icon name={option.icon} size={15} color={selected ? color.warn : color.muted} />
               </View>
 
               <View style={styles.rowText}>

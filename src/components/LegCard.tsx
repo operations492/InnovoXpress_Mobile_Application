@@ -8,6 +8,7 @@ import {
   textNumber,
   type Destination,
 } from '@/lib/navigate';
+import { formatPhone, toDialable } from '@/lib/phone';
 import { Card } from './Card';
 import { ContactRow } from './ContactRow';
 import { Icon } from './Icon';
@@ -95,16 +96,19 @@ export function LegCard({
       <View style={styles.contact}>
         <ContactRow icon={isPickup ? 'home' : 'user'} text={name} strong />
         {phone ? (
-          <ContactRow icon="phone" text={phone} href={`tel:${phone.replace(/\s+/g, '')}`} mono />
+          <ContactRow
+            icon="phone"
+            text={formatPhone(phone)}
+            href={`tel:${toDialable(phone)}`}
+            mono
+          />
         ) : null}
         {email ? <ContactRow icon="mail" text={email} href={`mailto:${email}`} mono /> : null}
       </View>
 
       {phone || email ? (
         <View style={styles.quick}>
-          {phone ? (
-            <QuickLink label="Call" icon="phone" onPress={() => callNumber(phone)} />
-          ) : null}
+          {phone ? <QuickLink label="Call" icon="phone" onPress={() => callNumber(phone)} /> : null}
           {/*
             Texting the customer belongs here, beside the name it sends to.
 
@@ -114,17 +118,13 @@ export function LegCard({
             misread: the number is printed directly above it.
           */}
           {phone ? (
-            <QuickLink
-              label="SMS"
-              icon="message-square"
-              onPress={() => textNumber(phone, name)}
-            />
+            <QuickLink label="SMS" icon="message-square" onPress={() => textNumber(phone, name)} />
           ) : null}
           {email ? (
             <QuickLink
               label="Email"
               icon="mail"
-              onPress={() => sendEmail(email, `Innovo Xpress delivery — ${name}`)}
+              onPress={() => sendEmail(email, `InnovoXpress delivery — ${name}`)}
             />
           ) : null}
         </View>

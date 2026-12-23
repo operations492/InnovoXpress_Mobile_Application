@@ -41,7 +41,7 @@ function refused(what: string) {
     title: `${what} is switched off`,
     tone: 'warn',
     icon: 'lock',
-    message: `Innovo Xpress needs ${what.toLowerCase()} access to set your profile picture.`,
+    message: `InnovoXpress needs ${what.toLowerCase()} access to set your profile picture.`,
     actions: [
       { label: 'Open settings', style: 'primary', onPress: () => void Linking.openSettings() },
       { label: 'Not now', style: 'cancel' },

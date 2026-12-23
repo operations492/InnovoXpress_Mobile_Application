@@ -6,8 +6,9 @@ import {
   type UseQueryOptions,
 } from '@tanstack/react-query';
 import * as endpoints from '@/api/endpoints';
-import type { ManualStatus, PodLeg, TaskDetail } from '@/api/types';
+import type { ManualStatus, PodLeg, ScanMethod, TaskDetail } from '@/api/types';
 import type { UploadFile } from '@/features/pod/capture';
+import { routeKeys } from '@/features/route/queries';
 import { setDisplayTimeZone } from '@/lib/format';
 
 /**
@@ -141,12 +142,16 @@ export function useChangeStatus(id: string) {
     onSuccess: (updated) => {
       qc.setQueryData(keys.task(id), updated);
       void qc.invalidateQueries({ queryKey: keys.tasks });
+      // A route stop opened as a job moves the Route section too; without this
+      // it would offer a step already taken until the next poll.
+      void qc.invalidateQueries({ queryKey: routeKeys.all });
     },
     onError: () => {
       // A 409 means the server's idea of the status differs from ours — someone
       // in dispatch moved it, or a retry landed twice. Refetch rather than guess.
       void qc.invalidateQueries({ queryKey: keys.task(id) });
       void qc.invalidateQueries({ queryKey: keys.tasks });
+      void qc.invalidateQueries({ queryKey: routeKeys.all });
     },
   });
 }
@@ -163,22 +168,41 @@ export interface CaptureArgs {
   idempotencyKey: string;
   /** Short from the POD screen, where a driver is waiting — see `CaptureProofInput`. */
   timeoutMs?: number;
+  /**
+   * The parcel label scanned (or typed) at a route delivery stop. Absent for a
+   * stop opened any other way, which then uploads exactly what it always did.
+   * The server answers 409 `SCAN_MISMATCH` if it is not this order's label.
+   */
+  scanCode?: string;
+  /** How `scanCode` was read. Only ever sent together with a `scanCode`. */
+  scanMethod?: ScanMethod;
 }
 
 /**
  * Capture proof. This is the only way PICKED_UP and DELIVERED are ever reached —
  * the status endpoint rejects both by schema — so a success here also means the
- * job moved, which is why everything about it is invalidated.
+ * job moved, which is why everything about it is invalidated. The route too: a
+ * proof moves a route stop's status and the run's progress.
  */
 export function useCaptureProof(id: string) {
   const qc = useQueryClient();
 
   return useMutation({
-    mutationFn: (args: CaptureArgs) => endpoints.captureProof({ id, ...args }),
+    mutationFn: ({ scanCode, scanMethod, ...args }: CaptureArgs) =>
+      endpoints.captureProof({
+        id,
+        ...args,
+        // Named rather than left in the spread: a spread key is never checked
+        // against `CaptureProofInput`, so a scan could silently never leave the
+        // phone. `scanMethod` without a code is a 400, so it only rides with one.
+        scanCode: scanCode || undefined,
+        scanMethod: scanCode ? scanMethod : undefined,
+      }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: keys.task(id) });
       void qc.invalidateQueries({ queryKey: keys.pod(id) });
       void qc.invalidateQueries({ queryKey: keys.tasks });
+      void qc.invalidateQueries({ queryKey: routeKeys.all });
     },
   });
 }
