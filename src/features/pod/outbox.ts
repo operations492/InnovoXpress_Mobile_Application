@@ -4,14 +4,18 @@ import { Directory, File, Paths } from 'expo-file-system';
 import type {
   BatchOrder,
   BulkFailure,
+  ManualStatus,
   OrderDocumentKind,
   PodLeg,
   ScanMethod,
+  TapFix,
 } from '@/api/types';
 import type { UploadFile } from './capture';
 
 /**
- * An offline queue for proof of delivery.
+ * An offline queue for everything a driver does to an order: the steps (Start,
+ * Arrived, Start deliveries) and the proof. It began as the proof's alone, which is
+ * why the storage names still say so.
  *
  * A courier captures proof in exactly the places a phone has no signal:
  * basements, lifts, metal-clad loading bays. Before this, an upload that failed
@@ -43,17 +47,6 @@ import type { UploadFile } from './capture';
 const KEY = 'ix.pod.outbox.v1';
 const DIR_NAME = 'pod-outbox';
 
-/**
- * A full day of stops for a driver who never regains signal.
- *
- * Bounded because each entry holds two images: an unbounded queue on a phone
- * that stays offline is a slow way to fill the disk. Past this the OLDEST is
- * dropped — the opposite of the GPS buffer's reasoning, where recent fixes
- * matter more, because here the oldest proof is the one whose stop is furthest
- * behind the driver and least likely to still be reconcilable.
- */
-const MAX_QUEUED = 30;
-
 /** What is kept on disk for one unsent proof. */
 interface StoredFile {
   /** File NAME only — see the note on iOS container paths above. */
@@ -62,16 +55,60 @@ interface StoredFile {
   type: string;
 }
 
+/** Why the server would not take an entry. Kept with it, for the driver to read. */
+export interface Refusal {
+  /** The API's code, or FILES_MISSING / GAVE_UP from this phone. */
+  code: string;
+  /** Shown to the driver as it came. */
+  message: string;
+  at: string;
+}
+
+/**
+ * One tap on Start or Arrived, for one order or for a whole route's pickup.
+ *
+ * In the same queue as the proofs, because the server takes a job's steps in order
+ * only: the proof behind an Arrived is refused until that Arrived has landed.
+ */
+export interface PendingStep {
+  kind: 'step';
+  id: string;
+  status: ManualStatus;
+  orders: StepOrder[];
+  /** When the driver tapped, and where. Never changed by a retry. */
+  occurredAt: string;
+  fix?: TapFix;
+  queuedAt: string;
+  /** Always true: no screen sends a step itself. */
+  armed: boolean;
+  /** See `PendingProof.tries`. */
+  tries?: number;
+  /** See `PendingProof.refused`. */
+  refused?: Refusal;
+}
+
+/** The number is kept so the queue can name an order that has left the phone's lists. */
+export interface StepOrder {
+  consignmentId: string;
+  orderNo: string;
+}
+
+/** When and where a capture was made. Absent on entries written by builds before 1.2.0. */
+interface Taken {
+  occurredAt?: string;
+  fix?: TapFix;
+}
+
 /**
  * A document signature captured at a stop, waiting to go.
  *
  * In the SAME queue as the proof deliberately. The server refuses proof for a
  * stop whose paperwork is unsigned, so a signature must land before the proof
- * for that stop — and the queue already drains strictly oldest-first, which is
+ * for that stop — and an order's entries go strictly oldest-first, which is
  * exactly that guarantee. Two queues would have no ordering between them at all,
  * and the proof would arrive first often enough to matter.
  */
-export interface PendingDocSignature {
+export interface PendingDocSignature extends Taken {
   kind: 'doc-signature';
   id: string;
   consignmentId: string;
@@ -86,10 +123,13 @@ export interface PendingDocSignature {
   signerName?: string | null;
   queuedAt: string;
   armed: boolean;
-  attempts: number;
+  /** See `PendingProof.tries`. */
+  tries?: number;
+  /** See `PendingProof.refused`. */
+  refused?: Refusal;
 }
 
-export interface PendingProof {
+export interface PendingProof extends Taken {
   /**
    * Discriminates the two things this queue carries. Absent on entries written
    * before document signing existed, which are all proofs — hence optional.
@@ -97,7 +137,10 @@ export interface PendingProof {
   kind?: 'proof';
   id: string;
   consignmentId: string;
-  /** Carried for display: the queue is shown before the task list can be fetched. */
+  /**
+   * The order's main number (see `features/tasks/orderNumber`). Carried for display:
+   * the queue is shown before the task list can be fetched.
+   */
   orderNo: string;
   leg: PodLeg;
   photo: StoredFile;
@@ -126,47 +169,40 @@ export interface PendingProof {
   idempotencyKey: string;
   queuedAt: string;
   /**
-   * Whether this entry is the queue's responsibility yet.
-   *
-   * An entry is written BEFORE the capture screen tries to upload, purely so the
-   * bytes survive the app being killed mid-request. While that upload is in
-   * flight the entry is not queued in any meaningful sense — nobody else should
-   * send it, and no screen should describe the stop as waiting. That is `armed:
-   * false`.
-   *
-   * It becomes armed when the upload fails in a way worth retrying, at which
-   * point the queue genuinely owns it. Everything that reads the queue —
-   * `peek`, `list`, `size` — sees armed entries only, which is what keeps a
-   * perfectly ordinary online capture from flashing "Sending" at the driver and
-   * stops the background sender racing the screen for the same stop.
-   *
-   * Anything found unarmed at startup is an orphan: the process that was
-   * uploading it is gone, so `armOrphans` adopts it. That is the case this whole
-   * mechanism exists for.
+   * False only on an entry written by a build before 1.2.0 whose screen was still
+   * uploading it when the app died. `armOrphans` adopts those at startup. Since then
+   * every entry is the queue's from the moment it is written.
    */
   armed: boolean;
-  /** Failed sends so far. Bounds how long one bad entry can block the queue. */
-  attempts: number;
+  /**
+   * Failed sends that count (see `countsAsTry`), absent until the first. Bounds how long one bad
+   * entry can block the queue. Not `attempts`: older builds left entries under that name whose
+   * count includes every try without signal.
+   */
+  tries?: number;
+  /**
+   * Set when the server refused this entry. It is then nobody's to send: the queue
+   * goes on without it, and it stays on the phone, files and all, until the driver
+   * tries it again or deletes it. Absent on everything still on its way.
+   */
+  refused?: Refusal;
 }
 
 /**
  * One signature and one photo covering every order loaded at a route's pickup.
  *
  * Sent as ONE request (`endpoints.pickupBatch`); the server gives each order its
- * own proof row with its own copy of both files. In the same queue as single
- * proofs for the same reason document signatures are: the queue drains strictly
- * oldest-first, so a delivery captured later can never overtake the pickup it
- * depends on.
+ * own proof row. In the same queue as single proofs for the same reason document
+ * signatures are: an order's entries go oldest-first, so a delivery captured later
+ * can never overtake the pickup it depends on.
  *
- * Deliberately NOT part of `PendingUpload`. Everything that reads `list()` asks
- * "is THIS stop's proof waiting?" by `consignmentId` and `leg`, and a batch is
- * not one stop — it has neither. Only the sender (`peek`) and the counters
- * (`size`) see it.
+ * Not part of `PendingUpload`: it has no `consignmentId` and no `leg` of its own.
+ * Ask `orderIdsOf` which orders it is about.
  *
  * The files are stored by NAME, like every other entry — see the note on iOS
  * container paths at the top of this file — and resolved by `materialise`.
  */
-export interface PendingBatchPickup {
+export interface PendingBatchPickup extends Taken {
   kind: 'batch-pickup';
   id: string;
   /** Minted when the driver opened Finish & sign; the server derives the batch id from it. */
@@ -177,16 +213,22 @@ export interface PendingBatchPickup {
   note?: string;
   orders: BatchOrder[];
   queuedAt: string;
-  /** Same meaning as on `PendingProof`: false while the screen is sending it itself. */
+  /** See `PendingProof.armed`. */
   armed: boolean;
-  attempts: number;
+  /** See `PendingProof.tries`. */
+  tries?: number;
+  /** See `PendingProof.refused`. After a partial refusal `orders` holds only the refused ones. */
+  refused?: Refusal;
 }
 
 /** What the per-stop readers see: proofs and document signatures. */
 export type PendingUpload = PendingProof | PendingDocSignature;
 
-/** Anything the outbox carries. Drained oldest-first, whatever the kind. */
-export type OutboxEntry = PendingUpload | PendingBatchPickup;
+/** Anything the outbox carries. Drained oldest-first per order, whatever the kind. */
+export type OutboxEntry = PendingUpload | PendingBatchPickup | PendingStep;
+
+/** An entry the server would not take. */
+export type RefusedEntry = OutboxEntry & { refused: Refusal };
 
 /** Narrowing helper: entries written before document signing have no `kind`. */
 export function isProof(entry: OutboxEntry): entry is PendingProof {
@@ -197,10 +239,49 @@ export function isBatchPickup(entry: OutboxEntry): entry is PendingBatchPickup {
   return entry.kind === 'batch-pickup';
 }
 
+export function isDocSignature(entry: OutboxEntry): entry is PendingDocSignature {
+  return entry.kind === 'doc-signature';
+}
+
+export function isStep(entry: OutboxEntry): entry is PendingStep {
+  return entry.kind === 'step';
+}
+
+/** On its way: handed to the queue, and not refused by the server. */
+export function isWaiting(entry: OutboxEntry): boolean {
+  return entry.armed && !entry.refused;
+}
+
 /* ------------------------------------------------------------------ storage */
 
 function outboxDir(): Directory {
   return new Directory(Paths.document, DIR_NAME);
+}
+
+/**
+ * The camera and the signature pad write to the cache, and the phone had already cleared it.
+ * Not a lack of space, and only taking it again helps.
+ */
+export class FileGoneError extends Error {
+  readonly file: 'photo' | 'signature';
+
+  constructor(file: 'photo' | 'signature') {
+    super(`The ${file} is not on this phone any more.`);
+    this.name = 'FileGoneError';
+    this.file = file;
+  }
+}
+
+/** Copy one capture out of the cache. */
+async function keep(uri: string, destination: File, what: 'photo' | 'signature'): Promise<void> {
+  if (destination.exists) destination.delete();
+  const source = new File(uri);
+  try {
+    await source.copy(destination);
+  } catch (e) {
+    if (!source.exists) throw new FileGoneError(what);
+    throw e;
+  }
 }
 
 /** Resolve a stored name back to a real file, against today's container path. */
@@ -234,22 +315,35 @@ async function readAll(): Promise<OutboxEntry[]> {
   }
 }
 
-/**
- * Writes exactly what it is given.
- *
- * It deliberately does NOT enforce `MAX_QUEUED`. It used to, with a
- * `slice(-MAX_QUEUED)`, and that was a quiet disk leak and a quiet data loss at
- * the same time: entries vanished from the index while their photos stayed in
- * the documents directory forever, with nothing logged to say a stop's proof had
- * been thrown away. Trimming is a decision about losing evidence, so it is made
- * out loud, in `enqueue`, where the files can be cleaned up with it.
- */
 async function writeAll(entries: OutboxEntry[]): Promise<void> {
-  if (entries.length === 0) {
-    await AsyncStorage.removeItem(KEY);
-    return;
-  }
-  await AsyncStorage.setItem(KEY, JSON.stringify(entries));
+  if (entries.length === 0) await AsyncStorage.removeItem(KEY);
+  else await AsyncStorage.setItem(KEY, JSON.stringify(entries));
+  publish(entries);
+}
+
+/* ----------------------------------------------------- what the screens see */
+
+/**
+ * The queue as last written, held in memory so a tap shows on the screen at once.
+ *
+ * Empty until the first read, which `startProofSync` makes when the app opens.
+ */
+let current: readonly OutboxEntry[] = [];
+const listeners = new Set<() => void>();
+
+function publish(entries: readonly OutboxEntry[]): void {
+  current = entries;
+  for (const listener of [...listeners]) listener();
+}
+
+/** For `useSyncExternalStore`: the same array until the queue changes. */
+export function snapshot(): readonly OutboxEntry[] {
+  return current;
+}
+
+export function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
 }
 
 /**
@@ -266,11 +360,27 @@ function exclusive<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
-/** The stored files an entry owns - two for a proof or a batch pickup, one for a signature. */
+/** The stored files an entry owns: two for a proof or a batch pickup, one for a signature, none for a step. */
 function filesOf(entry: OutboxEntry): StoredFile[] {
+  if (isStep(entry)) return [];
   return isProof(entry) || isBatchPickup(entry)
     ? [entry.photo, entry.signature]
     : [entry.signature];
+}
+
+/** The orders an entry is about: several for a batch pickup or a route's step, one for anything else. */
+export function orderIdsOf(entry: OutboxEntry): string[] {
+  return isBatchPickup(entry) || isStep(entry)
+    ? entry.orders.map((o) => o.consignmentId)
+    : [entry.consignmentId];
+}
+
+/** Whether both are the proof of one and the same stop, for at least one order. */
+function provesSameStop(a: OutboxEntry, b: OutboxEntry): boolean {
+  const legOf = (e: OutboxEntry) => (isBatchPickup(e) ? 'PICKUP' : isProof(e) ? e.leg : null);
+  if (legOf(a) === null || legOf(a) !== legOf(b)) return false;
+  const orders = new Set(orderIdsOf(a));
+  return orderIdsOf(b).some((id) => orders.has(id));
 }
 
 /** Best-effort removal of an entry's files. A leftover image is harmless. */
@@ -288,7 +398,32 @@ function discard(entry: OutboxEntry): void {
 
 /* ------------------------------------------------------------------- queue */
 
-export interface QueueProofInput {
+/**
+ * Save a step. Resolves once it is on the phone's storage, which is what makes it
+ * safe to move the screen on; rejects when the phone could not store it.
+ */
+export function enqueueStep(
+  input: Pick<PendingStep, 'status' | 'orders' | 'occurredAt' | 'fix'>,
+): Promise<void> {
+  // An entry about no order could never be sent, so it would wait for ever.
+  if (input.orders.length === 0) return Promise.resolve();
+  return exclusive(async () => {
+    const entry: PendingStep = {
+      kind: 'step',
+      id: `step-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      status: input.status,
+      orders: input.orders.map(({ consignmentId, orderNo }) => ({ consignmentId, orderNo })),
+      occurredAt: input.occurredAt,
+      ...(input.fix ? { fix: input.fix } : {}),
+      queuedAt: new Date().toISOString(),
+      armed: true,
+    };
+    await writeAll([...(await readAll()), entry]);
+  });
+}
+
+export interface QueueProofInput extends Taken {
+  occurredAt: string;
   consignmentId: string;
   orderNo: string;
   leg: PodLeg;
@@ -303,20 +438,7 @@ export interface QueueProofInput {
   scanMethod?: ScanMethod;
 }
 
-/**
- * Take a capture off the cache and into the queue.
- *
- * The copy happens BEFORE the entry is recorded, so a failure here leaves
- * nothing queued rather than an entry pointing at files that were never
- * written. The caller is then free to discard the originals.
- */
-/**
- * Queue a document signature, to go out ahead of the proof for the same stop.
- *
- * Armed immediately, unlike a stashed proof: nothing is trying to upload this in
- * the foreground, so there is no in-flight window to protect. It is the queue's
- * from the moment it is written.
- */
+/** Queue a document signature, to go out ahead of the proof for the same stop. */
 export function enqueueDocSignature(input: {
   consignmentId: string;
   orderNo: string;
@@ -325,6 +447,7 @@ export function enqueueDocSignature(input: {
   label: string;
   signature: UploadFile;
   signerName?: string | null;
+  occurredAt: string;
 }): Promise<string> {
   return exclusive(async () => {
     const dir = outboxDir();
@@ -336,9 +459,7 @@ export function enqueueDocSignature(input: {
 
     const ext = input.signature.name.split('.').pop()?.toLowerCase() ?? 'png';
     const filename = `${stamp}-docsig.${ext}`;
-    const destination = new File(dir, filename);
-    if (destination.exists) destination.delete();
-    await new File(input.signature.uri).copy(destination);
+    await keep(input.signature.uri, new File(dir, filename), 'signature');
 
     const entry: PendingDocSignature = {
       kind: 'doc-signature',
@@ -350,9 +471,9 @@ export function enqueueDocSignature(input: {
       label: input.label,
       signature: { file: filename, name: input.signature.name, type: input.signature.type },
       signerName: input.signerName ?? null,
+      occurredAt: input.occurredAt,
       queuedAt: new Date().toISOString(),
       armed: true,
-      attempts: 0,
     };
 
     await writeAll([...(await readAll()), entry]);
@@ -361,6 +482,13 @@ export function enqueueDocSignature(input: {
   });
 }
 
+/**
+ * Take a capture off the cache and into the queue.
+ *
+ * The copy happens BEFORE the entry is recorded, so a failure here leaves
+ * nothing queued rather than an entry pointing at files that were never
+ * written. The caller is then free to discard the originals.
+ */
 export function enqueue(input: QueueProofInput): Promise<string> {
   return exclusive(async () => {
     const dir = outboxDir();
@@ -378,15 +506,15 @@ export function enqueue(input: QueueProofInput): Promise<string> {
     const stamp =
       `${input.consignmentId}-${input.leg}-${Date.now()}-` + Math.random().toString(36).slice(2, 8);
 
-    const store = async (source: UploadFile, kind: string): Promise<StoredFile> => {
+    const store = async (
+      source: UploadFile,
+      kind: 'photo' | 'signature',
+    ): Promise<StoredFile> => {
       // The extension matters: the server reads the filename's type as well as
       // sniffing the bytes, and a name without one is treated as a plain field.
       const ext = source.name.split('.').pop()?.toLowerCase() ?? 'jpg';
       const filename = `${stamp}-${kind}.${ext}`;
-      const destination = new File(dir, filename);
-
-      if (destination.exists) destination.delete();
-      await new File(source.uri).copy(destination);
+      await keep(source.uri, new File(dir, filename), kind);
 
       return { file: filename, name: source.name, type: source.type };
     };
@@ -439,74 +567,31 @@ export function enqueue(input: QueueProofInput): Promise<string> {
             ...(input.scanMethod ? { scanMethod: input.scanMethod } : {}),
           }
         : {}),
+      occurredAt: input.occurredAt,
+      fix: input.fix,
       queuedAt: new Date().toISOString(),
-      // Not the queue's yet — the caller is about to try uploading it itself.
-      armed: false,
-      attempts: 0,
+      armed: true,
     };
 
     /*
-     * Make room, loudly.
-     *
-     * Reaching the cap means a driver has completed thirty stops without the
-     * phone ever regaining signal, which is already a bad day — but an unbounded
-     * queue of photographs on a device that never reconnects is a worse one. The
-     * oldest go first: their stops are furthest behind and least likely to still
-     * be reconcilable.
-     *
-     * Their files are deleted with them. Dropping the index entry alone would
-     * leave images in the documents directory that nothing will ever look at or
-     * remove again.
+     * Nothing is ever dropped to make room. A full disk fails the copy above, and
+     * the screen says so while the driver is still at the door.
      */
-    const existing = await readAll();
-
-    /*
-     * A route's batch pickup is outside the cap in both directions.
-     *
-     * Never dropped to make room — it is the pickup proof of every order on the
-     * run, not one stop's — and not counted either, so single proofs are trimmed
-     * exactly as they were before batches existed.
-     */
-    const capped = existing.filter((e): e is PendingUpload => !isBatchPickup(e));
-    const overflow = capped.length + 1 - MAX_QUEUED;
-
-    /*
-     * Only armed entries are eligible to be dropped.
-     *
-     * An unarmed one is being uploaded by a live screen right now; discarding it
-     * would delete the files out from under that request and leave the screen
-     * arming an id that no longer exists.
-     */
-    const droppable = capped.filter((e) => e.armed).slice(0, Math.max(0, overflow));
-
-    if (droppable.length > 0) {
-      for (const dropped of droppable) {
-        discard(dropped);
-        console.warn(
-          `[pod] outbox full (${MAX_QUEUED}) — discarded unsent proof for ` +
-            `${dropped.orderNo} (${dropped.leg}), captured ${dropped.queuedAt}`,
-        );
-      }
-    }
-
-    const droppedIds = new Set(droppable.map((e) => e.id));
-    const kept = existing.filter((e) => !droppedIds.has(e.id));
+    const kept = await readAll();
     await writeAll([...kept, entry]);
 
     if (__DEV__) {
       console.log(
-        `[pod] stashed ${entry.orderNo} (${entry.leg}) — ${kept.length + 1} in the outbox`,
+        `[pod] saved ${entry.orderNo} (${entry.leg}) — ${kept.length + 1} in the outbox`,
       );
     }
 
-    // Returned so a caller that goes on to upload immediately can take its own
-    // entry back out again on success, rather than leaving the sender to
-    // rediscover it and send it twice.
     return entry.id;
   });
 }
 
-export interface QueueBatchPickupInput {
+export interface QueueBatchPickupInput extends Taken {
+  occurredAt: string;
   idempotencyKey: string;
   photoUri: string;
   signatureUri: string;
@@ -531,17 +616,9 @@ function mimeFor(ext: string): string {
  * Take a route's batch pickup off the cache and into the queue.
  *
  * The same rules as `enqueue`: the bytes are copied into the durable outbox
- * folder BEFORE the entry is recorded, both files or neither, and the entry is
- * written unarmed because the Finish & sign screen is about to send it itself
- * (`sync.sendBatchPickupNow`). It becomes the queue's only if that send fails
- * in a way worth retrying (`arm`), or if the app dies mid-request (`armOrphans`).
- *
- * Exempt from `MAX_QUEUED`: nothing here drops anything to make room, and
- * `enqueue` never drops a batch.
- *
- * Returns the whole entry — the screen hands it straight to the sender.
+ * folder BEFORE the entry is recorded, both files or neither.
  */
-export function enqueueBatchPickup(input: QueueBatchPickupInput): Promise<PendingBatchPickup> {
+export function enqueueBatchPickup(input: QueueBatchPickupInput): Promise<string> {
   return exclusive(async () => {
     const dir = outboxDir();
     if (!dir.exists) dir.create({ intermediates: true });
@@ -550,15 +627,16 @@ export function enqueueBatchPickup(input: QueueBatchPickupInput): Promise<Pendin
     // millisecond must not share filenames.
     const stamp = `batch-${Date.now()}-` + Math.random().toString(36).slice(2, 8);
 
-    const store = async (uri: string, kind: string, fallbackExt: string): Promise<StoredFile> => {
+    const store = async (
+      uri: string,
+      kind: 'photo' | 'signature',
+      fallbackExt: string,
+    ): Promise<StoredFile> => {
       // The extension matters: the server reads the filename's type as well as
       // sniffing the bytes, and the sender passes this copy's URI on as-is.
       const ext = extensionOf(uri) ?? fallbackExt;
       const filename = `${stamp}-${kind}.${ext}`;
-      const destination = new File(dir, filename);
-
-      if (destination.exists) destination.delete();
-      await new File(uri).copy(destination);
+      await keep(uri, new File(dir, filename), kind);
 
       return { file: filename, name: `${kind}.${ext}`, type: mimeFor(ext) };
     };
@@ -591,19 +669,19 @@ export function enqueueBatchPickup(input: QueueBatchPickupInput): Promise<Pendin
       signedByName: input.signedByName,
       ...(input.note ? { note: input.note } : {}),
       orders: input.orders,
+      occurredAt: input.occurredAt,
+      fix: input.fix,
       queuedAt: new Date().toISOString(),
-      // Not the queue's yet — the screen is about to send it itself.
-      armed: false,
-      attempts: 0,
+      armed: true,
     };
 
     await writeAll([...(await readAll()), entry]);
 
     if (__DEV__) {
-      console.log(`[pod] stashed batch pickup of ${entry.orders.length} order(s)`);
+      console.log(`[pod] saved batch pickup of ${entry.orders.length} order(s)`);
     }
 
-    return entry;
+    return entry.id;
   });
 }
 
@@ -617,7 +695,7 @@ export function enqueueBatchPickup(input: QueueBatchPickupInput): Promise<Pendin
  * would sit at the head of the queue blocking every stop behind it.
  */
 export function materialise(
-  entry: OutboxEntry,
+  entry: PendingUpload | PendingBatchPickup,
 ): { photo?: UploadFile; signature: UploadFile } | null {
   const asUpload = (stored: StoredFile): UploadFile | null => {
     const file = resolve(stored);
@@ -635,72 +713,17 @@ export function materialise(
 }
 
 /**
- * Hand an entry over to the queue, because the screen could not send it.
+ * Adopt what a build before 1.2.0 left unarmed when it died mid-upload.
  *
- * Until this is called the entry is invisible to everything — the sender will
- * not touch it and no screen will report the stop as waiting.
- */
-export function arm(id: string): Promise<boolean> {
-  return exclusive(async () => {
-    const all = await readAll();
-
-    /*
-     * Reports whether the entry was actually there.
-     *
-     * It may not be: the index can be lost to a truncated write, or cleared by a
-     * sign-out racing this upload. Mapping over nothing and returning silently
-     * would have the screen tell the driver "Saved — will send when you have
-     * signal" about a capture that exists nowhere, which is the worst lie this
-     * feature could tell.
-     */
-    if (!all.some((e) => e.id === id)) return false;
-
-    await writeAll(all.map((e) => (e.id === id ? { ...e, armed: true } : e)));
-    return true;
-  });
-}
-
-/**
- * Entries a screen in THIS process is uploading right now.
- *
- * Empty at process start, which is the whole point: it lets `armOrphans`
- * distinguish "unarmed because somebody is uploading it" from "unarmed because
- * the process that was uploading it is gone". Without it, any second call to
- * `startProofSync` — a root remount, a sign-in after sign-out, Fast Refresh —
- * adopts a capture mid-flight, and the screen and the sender then upload the
- * same photo while the screen's cleanup deletes the files out from under the
- * sender's request.
- */
-const inFlight = new Set<string>();
-
-export function markInFlight(id: string): void {
-  inFlight.add(id);
-}
-
-export function clearInFlight(id: string): void {
-  inFlight.delete(id);
-}
-
-/**
- * Adopt anything left unarmed by a process that is no longer running.
- *
- * An unarmed entry means "a screen is uploading this right now". At startup that
- * cannot be true of anything — whatever was uploading died — so every survivor
- * is an orphan, and orphans are exactly what the stash exists to rescue: the app
- * was killed between writing the capture and finishing the request.
- *
- * `inFlight` is what keeps that premise honest when this runs at some moment
- * other than a cold start.
+ * Also the first read after the app opens, so it publishes what is waiting.
  */
 export function armOrphans(): Promise<number> {
   return exclusive(async () => {
     const all = await readAll();
-    const orphans = all.filter((e) => !e.armed && !inFlight.has(e.id));
-    if (orphans.length === 0) return 0;
-
-    const ids = new Set(orphans.map((e) => e.id));
-    await writeAll(all.map((e) => (ids.has(e.id) ? { ...e, armed: true } : e)));
-    return orphans.length;
+    const orphans = all.filter((e) => !e.armed).length;
+    if (orphans > 0) await writeAll(all.map((e) => ({ ...e, armed: true })));
+    else publish(all);
+    return orphans;
   });
 }
 
@@ -732,68 +755,150 @@ export function sweepOrphanFiles(): Promise<number> {
   });
 }
 
-/** Count a failed send against an entry, so it cannot be retried forever. */
-export function recordAttempt(id: string): Promise<void> {
+/** Count a failed send against an entry. Resolves to how many it has now. */
+export function recordAttempt(id: string): Promise<number> {
   return exclusive(async () => {
-    const all = await readAll();
-    await writeAll(all.map((e) => (e.id === id ? { ...e, attempts: (e.attempts ?? 0) + 1 } : e)));
+    let tries = 0;
+    const next = (await readAll()).map((e) => {
+      if (e.id !== id) return e;
+      tries = (e.tries ?? 0) + 1;
+      return { ...e, tries };
+    });
+    await writeAll(next);
+    return tries;
   });
 }
 
 /**
- * The oldest armed entry of ANY kind, ready to send. Nothing is removed until
- * the send succeeds. The sender is the only caller: it is the one reader that
- * must see batch pickups, because they hold their place in the order.
+ * Keep an entry the server refused, with the reason, instead of sending it again.
+ *
+ * `onlyOrders` is for a batch pickup the server took in part: the entry keeps the
+ * orders it refused, and one signature and photo still cover them. An id that is
+ * gone (a sign-out cleared the queue meanwhile) is left alone.
  */
-export function peek(): Promise<OutboxEntry | null> {
-  return exclusive(async () => (await readAll()).find((e) => e.armed) ?? null);
+export function markRefused(
+  id: string,
+  reason: Omit<Refusal, 'at'>,
+  onlyOrders?: ReadonlySet<string>,
+): Promise<void> {
+  return exclusive(async () => {
+    const refused: Refusal = { ...reason, at: new Date().toISOString() };
+    await writeAll(
+      (await readAll()).map((e) => {
+        if (e.id !== id) return e;
+        if (onlyOrders && isBatchPickup(e)) {
+          return { ...e, orders: e.orders.filter((o) => onlyOrders.has(o.consignmentId)), refused };
+        }
+        return { ...e, refused };
+      }),
+    );
+  });
 }
 
-/** Drop one entry and its files — only after the server has accepted it, or refused it permanently. */
+/**
+ * Take the orders one send was about out of a step, and drop it when none is left.
+ *
+ * What the server refused stays, as an entry of its own: the orders still held back
+ * (see `nextToSend`) keep the first one waiting, with a clean count.
+ */
+export function settleStep(
+  id: string,
+  sent: ReadonlySet<string>,
+  refusedOrders: ReadonlySet<string>,
+  reason?: Omit<Refusal, 'at'>,
+): Promise<void> {
+  return exclusive(async () => {
+    await writeAll(
+      (await readAll()).flatMap((e) => {
+        if (e.id !== id || !isStep(e)) return [e];
+        const held = e.orders.filter((o) => !sent.has(o.consignmentId));
+        const refused = e.orders.filter((o) => refusedOrders.has(o.consignmentId));
+        return [
+          ...(reason && refused.length > 0
+            ? [
+                {
+                  ...e,
+                  id: `${e.id}-refused-${Date.now()}`,
+                  orders: refused,
+                  refused: { ...reason, at: new Date().toISOString() },
+                },
+              ]
+            : []),
+          ...(held.length > 0 ? [{ ...e, orders: held, tries: undefined }] : []),
+        ];
+      }),
+    );
+  });
+}
+
+/**
+ * What the driver has to look at, oldest first: the "Needs attention" rows on the More tab.
+ *
+ * A step refused behind something of the same order that was refused before it is left
+ * out. It fails for that reason, and Try again on the first releases both.
+ */
+export function needsAttention(entries: readonly OutboxEntry[]): RefusedEntry[] {
+  const seen = new Set<string>();
+  return entries.filter((e): e is RefusedEntry => {
+    if (!e.refused) return false;
+    const ids = orderIdsOf(e);
+    const follows = isStep(e) && ids.every((id) => seen.has(id));
+    for (const id of ids) seen.add(id);
+    return !follows;
+  });
+}
+
+/**
+ * Put a refused entry back in the queue, in its old place and with a clean count.
+ *
+ * Together with anything else refused for the same order: a proof is refused while
+ * the signature on its paperwork is missing, and that signature may be the entry
+ * beside it. In their old places, the signature goes first.
+ *
+ * But not a proof while a newer one of the same stop is on its way. The server counts the
+ * first it gets, and that has to be the one from the present visit.
+ */
+export function retryRefused(id: string): Promise<void> {
+  return exclusive(async () => {
+    const all = await readAll();
+    const chosen = all.find((e) => e.id === id);
+    if (!chosen) return;
+
+    const orders = new Set(orderIdsOf(chosen));
+    const newerGoes = (old: OutboxEntry, at: number) =>
+      all.slice(at + 1).some((e) => (e === chosen || isWaiting(e)) && provesSameStop(old, e));
+
+    await writeAll(
+      all.map((e, at) => {
+        if (!e.refused || !orderIdsOf(e).some((o) => orders.has(o))) return e;
+        if (!newerGoes(e, at)) return { ...e, refused: undefined, tries: 0 };
+        const message = 'A newer proof of this stop is waiting to be sent, and it goes first.';
+        return e === chosen ? { ...e, refused: { ...e.refused, message } } : e;
+      }),
+    );
+  });
+}
+
+/** Everything still to send, oldest first. Nothing is removed until its send succeeds. */
+export function waiting(): Promise<OutboxEntry[]> {
+  return exclusive(async () => (await readAll()).filter(isWaiting));
+}
+
+/** Drop one entry and its files — only once the server has it, or the driver chose to delete it. */
 export function remove(id: string): Promise<void> {
   return exclusive(async () => {
     const all = await readAll();
     const entry = all.find((e) => e.id === id);
-    if (entry) discard(entry);
+    // The files last. An entry left behind by a write that failed is sent once more and settles
+    // under its key; without its files it would be reported to the driver as lost.
     await writeAll(all.filter((e) => e.id !== id));
+    if (entry) discard(entry);
   });
 }
 
-/**
- * How many uploads are genuinely waiting — armed only, so an in-flight stash is
- * not counted. A queued batch pickup counts as one: the retry timer must keep
- * running for it like for anything else.
- */
+/** How many entries are waiting, whatever the kind: the retry timer runs for as long as there are any. */
 export function size(): Promise<number> {
-  return exclusive(async () => (await readAll()).filter((e) => e.armed).length);
-}
-
-/**
- * Armed proofs and document signatures only: what the screens describe as
- * waiting to send, stop by stop. Batch pickups are left out — they have no
- * single `consignmentId` or `leg` for a per-stop reader to match.
- */
-export function list(): Promise<PendingUpload[]> {
-  return exclusive(async () =>
-    (await readAll()).filter((e): e is PendingUpload => e.armed && !isBatchPickup(e)),
-  );
-}
-
-/**
- * Every order inside a batch pickup the outbox still holds — queued, or left
- * behind by a process that died mid-send. Finish & sign leaves these out, so a
- * driver who comes back before the first pickup lands does not sign for the
- * same orders twice.
- */
-export function batchPickupOrderIds(): Promise<Set<string>> {
-  return exclusive(
-    async () =>
-      new Set(
-        (await readAll()).flatMap((e) =>
-          isBatchPickup(e) ? e.orders.map((o) => o.consignmentId) : [],
-        ),
-      ),
-  );
+  return exclusive(async () => (await readAll()).filter(isWaiting).length);
 }
 
 /* ------------------------------------------------- batch pickup refusals */
@@ -855,7 +960,7 @@ export function batchFailures(): Promise<BatchFailureNote[]> {
 export function clear(): Promise<void> {
   return exclusive(async () => {
     for (const entry of await readAll()) discard(entry);
-    await AsyncStorage.removeItem(KEY);
+    await writeAll([]);
     // The departing driver's refusals are not the next one's business either.
     await AsyncStorage.removeItem(FAILURES_KEY);
   });

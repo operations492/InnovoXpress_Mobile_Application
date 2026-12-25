@@ -22,7 +22,7 @@ import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { TaskCard } from '@/components/TaskCard';
 import { Tiny } from '@/components/Text';
 import { usePendingProofIds } from '@/features/pod/usePendingProof';
-import { useMyRoute } from '@/features/route/queries';
+import { useMyRoutes } from '@/features/route/queries';
 import { routeOrderIds } from '@/features/route/routeRun';
 import { filterTasks, isFiltering, type DueFilter } from '@/features/tasks/filter';
 import { useMyHistory, useMyTasks } from '@/features/tasks/queries';
@@ -132,17 +132,17 @@ export default function TasksScreen() {
   const queuedIds = usePendingProofIds();
 
   /*
-   * The planned route dispatch sent, if any. Its orders live on the Route
-   * tab, in route order, so they are taken out of the Active and Carrying
-   * lanes rather than shown twice. With no route (or an empty one) the set is
-   * empty and the screen is exactly what it was.
+   * The planned routes dispatch sent, if any. The orders of every unfinished
+   * one live on the Routes tab, in route order, so they are taken out of the
+   * Active and Carrying lanes rather than shown twice. A finished route hides
+   * nothing: an order dispatch restarted is a normal job again. With no route
+   * the set is empty and the screen is exactly what it was.
    */
-  const myRoute = useMyRoute();
-  const route = myRoute.data;
-  const routeIds = useMemo<ReadonlySet<string>>(
-    () => (route && route.stops.length > 0 ? routeOrderIds(route) : NO_ROUTE_IDS),
-    [route],
-  );
+  const myRoutes = useMyRoutes();
+  const routeIds = useMemo<ReadonlySet<string>>(() => {
+    const ids = routeOrderIds(myRoutes.data ?? []);
+    return ids.size > 0 ? ids : NO_ROUTE_IDS;
+  }, [myRoutes.data]);
 
   const lanes = useMemo(() => {
     /*
@@ -167,7 +167,7 @@ export default function TasksScreen() {
     const live = [...(data ?? [])]
       .sort((a, b) => at(b.updatedAt) - at(a.updatedAt))
       .filter((t) => t.status !== 'DELIVERED');
-    // Route orders are listed on the Route tab, not here — except while
+    // Route orders are listed on the Routes tab, not here — except while
     // searching (see `filtered`). With no route this is `live` unchanged.
     const active = routeIds.size > 0 ? live.filter((t) => !routeIds.has(t.id)) : live;
 
@@ -219,9 +219,9 @@ export default function TasksScreen() {
   const filtered = useMemo(() => {
     /*
      * A search looks through every live job, route orders included. They are
-     * left out of the idle lanes only because the Route tab lists them;
+     * left out of the idle lanes only because the Routes tab lists them;
      * leaving them out of a search too would answer "no job matches" for an
-     * order that is live and assigned, just sitting in the route.
+     * order that is live and assigned, just sitting in a route.
      */
     const searching = isFiltering(deferredQuery, due);
     const base = searching ? lanes.live : lanes.active;
@@ -257,8 +257,8 @@ export default function TasksScreen() {
   const loadingMore = onHistory && history.isFetchingNextPage;
 
   /*
-   * Live jobs held back from the lanes because they are on the route. An empty
-   * lane then points at the Route tab rather than claiming the driver has
+   * Live jobs held back from the lanes because they are on a route. An empty
+   * lane then points at the Routes tab rather than claiming the driver has
    * nothing left. With no route this is always false.
    */
   const onRoute = lanes.live.length > lanes.active.length;
@@ -515,7 +515,8 @@ export default function TasksScreen() {
     );
   }
 
-  if (isError) {
+  // Only when there is nothing to show: a failed poll must not take the jobs away.
+  if (isError && !data) {
     return (
       <View style={styles.screen}>
         {header}
@@ -613,7 +614,7 @@ export default function TasksScreen() {
             onRefresh={() => {
               void refetch();
               // A route dispatch just sent moves its orders out of the lanes on the same pull.
-              void myRoute.refetch();
+              void myRoutes.refetch();
             }}
             tintColor={color.primary}
             colors={[color.primary]}
@@ -832,17 +833,17 @@ function NoMatches({
 function LaneEmpty({ lane, onRoute }: { lane: Lane; onRoute: boolean }) {
   /*
    * Route orders are kept out of Active and Carrying, so an empty lane may only
-   * mean the work is on the Route tab — say that rather than "all done".
+   * mean the work is on the Routes tab — say that rather than "all done".
    */
   if (onRoute && lane !== 'completed') {
     return (
       <EmptyState
         icon="truck"
-        title="Your route is on the Route tab"
+        title="Your jobs are on the Routes tab"
         message={
           lane === 'carrying'
             ? 'Route parcels you have picked up are tracked there. Others appear here the moment you capture their pickup proof.'
-            : 'Its stops are listed there, in order. Jobs outside the route appear here as soon as dispatch assigns them.'
+            : 'The stops are listed there, in order. Jobs that are not on a route appear here as soon as dispatch assigns them.'
         }
       />
     );

@@ -1,15 +1,35 @@
+import { useCallback } from 'react';
 import {
   useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
-  type UseQueryOptions,
+  type QueryClient,
 } from '@tanstack/react-query';
 import * as endpoints from '@/api/endpoints';
-import type { ManualStatus, PodLeg, ScanMethod, TaskDetail } from '@/api/types';
+import type {
+  ConsignmentStatus,
+  DriverRoute,
+  DriverTasksResponse,
+  ManualStatus,
+  PodLeg,
+  ScanMethod,
+  TapFix,
+  TaskDetail,
+} from '@/api/types';
 import type { UploadFile } from '@/features/pod/capture';
-import { routeKeys } from '@/features/route/queries';
+import * as outbox from '@/features/pod/outbox';
+import {
+  noteMoved,
+  readWithMoves,
+  routesWithStatus,
+  withQueuedStatus,
+} from '@/features/pod/queuedStatus';
+import * as proofSync from '@/features/pod/sync';
+import { useQueuedStatuses } from '@/features/pod/usePendingProof';
+import { routeKeys, RUN_GC_MS } from '@/features/route/queries';
 import { setDisplayTimeZone } from '@/lib/format';
+import { serverTime } from '@/lib/serverClock';
 
 /**
  * Query keys, in one place so an invalidation can never miss a screen.
@@ -55,6 +75,14 @@ export function useMe(enabled = true) {
   });
 }
 
+/** Every job of the list where `movedTo` says it is. */
+function tasksWithStatus(
+  list: DriverTasksResponse,
+  movedTo: (id: string) => ConsignmentStatus | undefined,
+): DriverTasksResponse {
+  return { ...list, data: list.data.map((t) => withQueuedStatus(t, movedTo(t.id))) };
+}
+
 /**
  * The driver's work list.
  *
@@ -62,14 +90,22 @@ export function useMe(enabled = true) {
  * dispatcher's (`dispatch:tasks`, `dispatch:drivers`) and a driver token is not
  * meant to join them. A slow poll plus refetch-on-focus is what the console does
  * underneath its subscription anyway, and it is the safety net there too.
+ *
+ * Not `enabled` means: only what is in memory, asking the server nothing.
  */
-export function useMyTasks(includeDelivered = false) {
+export function useMyTasks(includeDelivered = false, enabled = true) {
+  const queued = useQueuedStatuses();
   return useQuery({
     queryKey: keys.taskList(includeDelivered),
-    queryFn: () => endpoints.getMyTasks(includeDelivered),
-    select: (r) => r.data,
+    queryFn: () => readWithMoves(() => endpoints.getMyTasks(includeDelivered), tasksWithStatus),
+    select: useCallback(
+      (r: DriverTasksResponse) => tasksWithStatus(r, (id) => queued.get(id)).data,
+      [queued],
+    ),
+    enabled,
     refetchInterval: 45_000,
     staleTime: 15_000,
+    gcTime: RUN_GC_MS,
   });
 }
 
@@ -104,13 +140,28 @@ export function useMyHistory(enabled = true) {
   });
 }
 
-export function useTask(id: string | undefined, options?: Partial<UseQueryOptions<TaskDetail>>) {
+export function useTask(id: string | undefined) {
+  const queued = useQueuedStatuses().get(id ?? '');
   return useQuery({
     queryKey: keys.task(id ?? 'none'),
-    queryFn: () => endpoints.getTask(id!),
+    queryFn: () =>
+      readWithMoves(
+        () => endpoints.getTask(id!),
+        (t, movedTo) => withQueuedStatus(t, movedTo(t.id)),
+      ),
+    select: useCallback((t: TaskDetail) => withQueuedStatus(t, queued), [queued]),
     enabled: Boolean(id),
     staleTime: 10_000,
-    ...options,
+    gcTime: RUN_GC_MS,
+    /*
+     * Asked again only until it has been read. What the screen shows meanwhile may be the
+     * phone's own idea of the job (`applyMoved`), and dispatch may have changed it. Not after a
+     * refusal: the server says the same thing until something changes.
+     */
+    refetchInterval: ({ state }) =>
+      (state.isInvalidated || state.status === 'error') && proofSync.isRetryable(state.error)
+        ? 45_000
+        : false,
   });
 }
 
@@ -126,37 +177,84 @@ export function useProofs(id: string | undefined, enabled = true) {
   });
 }
 
+export interface StepVariables {
+  status: ManualStatus;
+  orders: outbox.StepOrder[];
+  /** Where the driver stands, for an arrival. */
+  fix?: TapFix;
+}
+
 /**
- * One manual step forward.
+ * One manual step forward, for one order or for a whole route.
  *
- * The server answers with the whole updated job, so the detail cache is written
- * from the response rather than refetched — the screen the driver is looking at
- * updates in the same tick the button releases.
+ * Done as soon as it is saved on the phone. The sender takes it from there, now or when
+ * there is signal, and the screens show the new status meanwhile (`withQueuedStatus`).
  */
-export function useChangeStatus(id: string) {
+export function useTakeStep() {
   const qc = useQueryClient();
 
-  return useMutation({
-    mutationFn: ({ status, note }: { status: ManualStatus; note?: string }) =>
-      endpoints.changeStatus(id, status, note),
-    onSuccess: (updated) => {
-      qc.setQueryData(keys.task(id), updated);
-      void qc.invalidateQueries({ queryKey: keys.tasks });
-      // A route stop opened as a job moves the Route section too; without this
-      // it would offer a step already taken until the next poll.
-      void qc.invalidateQueries({ queryKey: routeKeys.all });
+  return useMutation<void, Error, StepVariables>({
+    mutationFn: async ({ status, orders, fix }) => {
+      if (proofSync.queueRuns) {
+        // The time of the position, when there is one: the server refuses an arrival whose
+        // position is not from the moment of the tap.
+        const occurredAt = fix?.recordedAt ?? serverTime();
+        await outbox.enqueueStep({ status, orders, occurredAt, fix });
+        void proofSync.flush();
+        return;
+      }
+      for (const o of orders) await endpoints.changeStatus(o.consignmentId, status);
     },
-    onError: () => {
-      // A 409 means the server's idea of the status differs from ours — someone
-      // in dispatch moved it, or a retry landed twice. Refetch rather than guess.
-      void qc.invalidateQueries({ queryKey: keys.task(id) });
-      void qc.invalidateQueries({ queryKey: keys.tasks });
-      void qc.invalidateQueries({ queryKey: routeKeys.all });
+    onSettled: () => {
+      // With the queue, the sender says when there is something new to read.
+      if (!proofSync.queueRuns) refetchRun(qc);
     },
   });
 }
 
+/** Read again what a step or a proof can change. */
+export function refetchRun(qc: QueryClient): void {
+  for (const queryKey of [keys.tasks, routeKeys.all, ['task'], ['pod']]) {
+    void qc.invalidateQueries({ queryKey });
+  }
+}
+
+/**
+ * The server moved these orders: put that in what the screens read, before the queue lets
+ * go of the entry. Otherwise they would show the old status until the next read.
+ */
+export async function applyMoved(
+  qc: QueryClient,
+  ids: readonly string[],
+  status: ConsignmentStatus,
+): Promise<void> {
+  // A read that left before the order moved would bring the old status back. A first read is
+  // let through, and corrected when it lands (`readWithMoves`): stopping it would leave the
+  // screen empty until this pass has ended.
+  noteMoved(ids, status);
+  await Promise.all(
+    [keys.taskList(false), routeKeys.mine, ...ids.map(keys.task)].map((queryKey) =>
+      qc.cancelQueries({ queryKey, exact: true, predicate: (q) => q.state.data !== undefined }),
+    ),
+  );
+
+  const moved = new Set(ids);
+  const at = (id: string) => (moved.has(id) ? status : undefined);
+  qc.setQueryData<DriverTasksResponse>(
+    keys.taskList(false),
+    (r) => r && tasksWithStatus(r, at),
+  );
+  qc.setQueryData<DriverRoute[]>(
+    routeKeys.mine,
+    (routes) => routes && routesWithStatus(routes, at),
+  );
+  for (const id of ids) {
+    qc.setQueryData<TaskDetail>(keys.task(id), (t) => t && withQueuedStatus(t, status));
+  }
+}
+
 export interface CaptureArgs {
+  id: string;
   leg: PodLeg;
   photo: { uri: string; name: string; type: string };
   signature: { uri: string; name: string; type: string };
@@ -166,6 +264,9 @@ export interface CaptureArgs {
   itemCount: number;
   note?: string;
   idempotencyKey: string;
+  /** When and where it was captured. */
+  occurredAt: string;
+  fix?: TapFix;
   /** Short from the POD screen, where a driver is waiting — see `CaptureProofInput`. */
   timeoutMs?: number;
   /**
@@ -179,18 +280,18 @@ export interface CaptureArgs {
 }
 
 /**
- * Capture proof. This is the only way PICKED_UP and DELIVERED are ever reached —
- * the status endpoint rejects both by schema — so a success here also means the
- * job moved, which is why everything about it is invalidated. The route too: a
- * proof moves a route stop's status and the run's progress.
+ * Send a proof from the screen itself: in demo mode and on the web preview, where there is
+ * no queue, and when the phone could not store it. A proof is the only way PICKED_UP and
+ * DELIVERED are ever reached — the status endpoint rejects both by schema — so a success
+ * here also means the job moved, which is why everything about it is read again. The route
+ * too: a proof moves a route stop's status and the run's progress.
  */
-export function useCaptureProof(id: string) {
+export function useCaptureProof() {
   const qc = useQueryClient();
 
   return useMutation({
     mutationFn: ({ scanCode, scanMethod, ...args }: CaptureArgs) =>
       endpoints.captureProof({
-        id,
         ...args,
         // Named rather than left in the spread: a spread key is never checked
         // against `CaptureProofInput`, so a scan could silently never leave the
@@ -198,12 +299,7 @@ export function useCaptureProof(id: string) {
         scanCode: scanCode || undefined,
         scanMethod: scanCode ? scanMethod : undefined,
       }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: keys.task(id) });
-      void qc.invalidateQueries({ queryKey: keys.pod(id) });
-      void qc.invalidateQueries({ queryKey: keys.tasks });
-      void qc.invalidateQueries({ queryKey: routeKeys.all });
-    },
+    onSuccess: () => refetchRun(qc),
   });
 }
 

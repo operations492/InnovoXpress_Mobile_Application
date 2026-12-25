@@ -295,6 +295,7 @@ function toListRow(job: TaskDetail): DriverTask {
   return {
     id: job.id,
     orderNo: job.orderNo,
+    clientReference: job.clientReference,
     status: job.status,
     priority: job.priority,
     taskType: job.taskType,

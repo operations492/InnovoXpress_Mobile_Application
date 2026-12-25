@@ -58,8 +58,10 @@ export function useChatInbox(userId: string | undefined) {
            * thread renders. Refetching here would add a round trip to the one
            * path where speed is the entire point.
            */
-          qc.setQueryData<ChatMessagesPage>(keys.messages(message.conversationId), (page) => {
-            const base = page ?? { data: [], meta: { hasMore: false, nextCursor: null } };
+          qc.setQueryData<ChatMessagesPage>(keys.messages(message.conversationId), (base) => {
+            // Never loaded on this phone: opening the thread reads all of it. A page
+            // made here would show this one message as the whole conversation.
+            if (!base) return undefined;
 
             const index = base.data.findIndex(
               (m) =>

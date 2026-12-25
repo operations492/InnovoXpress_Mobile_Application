@@ -54,8 +54,8 @@ Notifications.setNotificationHandler({
  * would answer 403 — that tap belongs on their work list.
  *
  * The three `route-*` kinds carry `routeId` and nothing else: the route is read
- * from `GET /api/routes/me`, never from the push, and a tap on one lands on the
- * Route tab (`/routes`).
+ * from `GET /api/routes/mine`, never from the push. A tap opens that route; for a
+ * cancelled one it opens the list (`/routes`).
  *
  * Treat the union as open. A newer server may send a kind this build has never
  * heard of, and the tap handler falls through to the list rather than doing
@@ -72,6 +72,8 @@ export interface PushData {
     | 'route-cancelled';
   taskId?: string;
   conversationId?: string;
+  /** On a `chat-message` from an order's own chat: the order it belongs to. */
+  consignmentId?: string;
   routeId?: string;
 }
 
@@ -83,13 +85,19 @@ export function isRouteKind(kind: unknown): boolean {
 /**
  * Whether a push makes the cached route (`['route']`) stale.
  *
- * The route kinds obviously. `task-removed` and `tasks-assigned` too: an order
- * unassigned or swapped away is auto-dropped from the plan on the server, and a
- * bulk assign usually comes just before the route is sent, so both change what
- * `GET /api/routes/me` answers.
+ * The route kinds obviously. The task kinds too: an order unassigned or swapped
+ * away is auto-dropped from the plan on the server, a bulk assign usually comes
+ * just before the route is sent, and `task-assigned` is also what dispatch
+ * changing one of my orders sends. All of them change what `GET /api/routes/mine`
+ * answers.
  */
 export function touchesRoute(kind: unknown): boolean {
-  return isRouteKind(kind) || kind === 'task-removed' || kind === 'tasks-assigned';
+  return (
+    isRouteKind(kind) ||
+    kind === 'task-removed' ||
+    kind === 'tasks-assigned' ||
+    kind === 'task-assigned'
+  );
 }
 
 /**
@@ -97,7 +105,7 @@ export function touchesRoute(kind: unknown): boolean {
  *
  * Its own pair of listeners beside the ones in `PushNotifications.tsx`, which
  * keep doing exactly what they did (refresh `['tasks']`, open the right screen;
- * a route kind already opens `/routes` there). This only adds the route
+ * a route kind already opens its route there). This only adds the route
  * refresh, for a foreground arrival and for a tap alike. Returns the teardown,
  * like `startProofSync`, so a root `useEffect` can own it.
  */

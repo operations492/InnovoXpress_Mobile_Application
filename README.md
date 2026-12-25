@@ -162,12 +162,14 @@ npx expo-doctor         # 21/21 at time of writing
 |---|---|---|
 | Sign in | `app/sign-in.tsx` | Supabase Auth directly |
 | Tasks (the run) | `app/(tabs)/index.tsx` | `GET /api/drivers/me/consignments` |
+| Routes · one route | `app/(tabs)/routes.tsx`, `app/route/[routeId].tsx` | `GET /api/routes/mine` |
 | Map of the run | `app/(tabs)/map.tsx` | one `GET /api/consignments/:id` per job |
 | History | `app/(tabs)/history.tsx` | `…/me/consignments?includeDelivered=true` |
 | Profile · shift · GPS queue | `app/(tabs)/more.tsx` | `GET /api/auth/me`, `POST /api/drivers/me/shift` |
-| Task info | `app/task/[id]/index.tsx` | `GET /api/consignments/:id`, `PATCH /:id/status` |
+| Task info | `app/task/[id]/index.tsx` | `GET /api/consignments/:id`, `POST /api/consignments/status-bulk` |
 | Items & packages | `app/task/[id]/items.tsx` | `GET /api/consignments/:id` |
 | Proof capture | `app/task/[id]/complete.tsx` | `POST /api/consignments/:id/pod/:leg` |
+| Chat of a job | `app/task/[id]/chat.tsx` | `POST /api/consignments/:id/chat`, then `/api/chat/conversations/:id/*` |
 
 Plus position reporting while on shift → `POST /api/drivers/me/locations`.
 
@@ -186,15 +188,15 @@ ASSIGNED ──Start Pickup──► EN_ROUTE_TO_PICKUP ──Arrive──► AT
 DELIVERED ◄──photo + signature── AT_DELIVERY ◄──Arrive── EN_ROUTE_TO_DELIVERY ◄──Start Delivery── PICKED_UP
 ```
 
-The four "travelling / arrived" edges go through `PATCH /status`. **`PICKED_UP`
-and `DELIVERED` do not** — the request schema rejects those words. They happen
-only when a photo *and* a signature upload succeeds, and the server changes the
-status inside the same transaction that stores the proof, so the two can never
-disagree.
+The four "travelling / arrived" edges go through `POST /api/consignments/status-bulk`,
+for one order as for a whole route. **`PICKED_UP` and `DELIVERED` do not** — the
+request schema rejects those words. They happen only when a photo *and* a signature
+upload succeeds, and the server changes the status inside the same transaction that
+stores the proof, so the two can never disagree.
 
 `src/features/tasks/statusFlow.ts` mirrors that machine so the button can be
 labelled before the network answers. It is a mirror, not an authority: the server
-re-checks every edge and answers 409, and the screen refetches rather than argues.
+re-checks every edge, and a step it refuses goes to Needs attention (below).
 
 ### Proof of delivery
 
@@ -211,6 +213,128 @@ The mockup's *Recipient* field has no column behind it — the POD endpoint acce
 only `capturedByDriverId` and `note` — so the name is folded into the note as
 `Received by <name> — <note>`. It lands on the record where dispatch can read it
 rather than nowhere.
+
+### Working without signal
+
+Every step and every proof is **saved on the phone first**, then the screen moves on,
+then it is sent. There is one queue for all of it, steps, proofs, document signatures
+and batch pickups: `src/features/pod/outbox.ts` holds it, `sync.ts` sends it. An entry
+leaves the phone only when the server has it, when the driver deletes it, or at
+sign-out. There is no limit on how many can wait.
+
+- **Order.** The entries of one order go strictly oldest first. Other orders do not wait
+  for it. A step for many orders is split: the orders that can go, go. A batch pickup is
+  one signature and is not split, so it waits until all its orders can go.
+- **Time and place.** Every entry carries `occurredAt`, the moment of the tap by the server's
+  clock (see "The phone's clock" below). Steps and proofs also carry `fix`, the position at
+  that moment, when the phone has one. Waiting is billed from the tap and not from the moment
+  the entry arrives.
+- **Arrived is checked on the phone, before it is saved** (`src/features/tasks/arrival.ts`):
+  within 100 m of that order's own pin, plus the GPS accuracy up to another 100 m. Too
+  far, no position or no pin: nothing is saved and the driver is told why, order by order
+  when it was for several. The server checks the same rule again.
+- **What the screens show.** `queuedStatus.ts` puts the waiting steps on top of the
+  server's status. A signed delivery is the exception: it stays "Sending" until the server
+  has it. The lists stay in memory for 12 hours. A list that was read before a step landed
+  gets that step as well, so a slow answer never moves an order back. A job that was never
+  opened is put together from the lists (`src/features/tasks/listedJob.ts`), except when the
+  server refuses it.
+- **When it sends.** After every save, when the app comes to the front, on a timer (5
+  seconds, up to one minute), and from the background location task, because the phone
+  suspends the timer while the driver is in the navigation app.
+- **Nothing waits for ever.** Every request has a time limit, the sign-in token too. An entry
+  that timed out goes behind the others, so one photo that is too heavy for the line does not
+  hold them up.
+- **No space on the phone.** The proof is then sent straight from the screen, after what is
+  still waiting for that order. If that fails nothing is saved, and the screen says so.
+
+| What happened | What the queue does |
+|---|---|
+| No signal, 401, 408, 426, 429 | Keeps it and tries again. **Never counts as a try** |
+| 5xx, or an unexpected error | Counts as a try. After 20 it goes to Needs attention. Two 5xx in a row end the pass |
+| 409 on a document signature | Asks the server whether it is stored already. Yes: done. No: Needs attention |
+| 409 on a proof | Needs attention. A proof that is stored is answered 200, by its key, so "already captured" is about another proof |
+| Any other 4xx, or an order refused in the answer to a step or a batch pickup | Needs attention at once, and the next entry goes |
+| Accepted, but dispatch had changed some orders of a pickup (`savedToHistory`) | Done. A message names them: take them only if the app shows Picked Up, else ask dispatch |
+
+**Needs attention** is on the More tab, which carries a badge with the number. Each
+row gives the server's reason, with *Try again* and *Delete from this phone* (asked
+twice). *Try again* also releases what else was refused for the same orders, in the old
+order. A refused entry is not "waiting", so the driver can also do the stop again. Then the
+newer proof goes first, whatever the driver presses, and *Try again* leaves the old one where
+it is.
+
+**The phone's clock** may be wrong, and waiting is billed from the times the phone sends. So
+`src/api/client.ts` reads the server's time from the `Date` header of our own API's answers,
+and `src/lib/serverClock.ts` keeps the difference, in memory only. Take the time of a tap from
+`serverTime()`, never from `new Date()`.
+
+- The correction is made once, at the tap, for `occurredAt` and for the time of the position
+  that goes with it. Both are stored in the queue, so a retry sends the same values.
+- A difference below 30 seconds counts as none. Answers that took over 10 seconds or have no
+  readable `Date` are not used. On iOS the system may answer a GET from its cache, with an old
+  date, so a GET there only counts when it puts the phone further behind than we knew.
+- On Android a position can carry satellite time, which is right already and is not corrected.
+  The live position pings are never corrected.
+- Until the first answer after a start of the app, a tap gets the phone's own time.
+- When the clock is set back, the difference is forgotten at the next request (sent or not) or
+  tap, and a tap gets the phone's own time until the next answer. It goes unnoticed when more
+  time than the change has passed since the last request; the pings go every 45 seconds. When the
+  clock is set forward without signal, the times are too late until the next answer.
+
+The server never accepts a time in the future or before the step in front of it. So everything
+still gets through in those cases, but the waiting time can come out wrong, or zero.
+
+Photos are made smaller before they are saved (1600 px on the long side,
+`src/features/pod/capture.ts`), so they get through on a weak line.
+
+### Several routes
+
+A driver can have Route 1, 2 and 3 on one day, each with its own pickup, stops and
+progress. `GET /api/routes/mine` returns all of them with their stops, today's
+finished ones included, in **one query** (`src/features/route/queries.ts`):
+
+- `useMyRoutes()` is the whole list. `useMyRoute(routeId)` is one of them, and never
+  turns into another route: it is null when that id is no longer on the phone.
+- `routeRun.ts` holds the rules: which routes are open, which comes first, what Start
+  asks about, which button is next. No screen decides these on its own.
+- Load scans are stored per route (`scanStore.ts`), and only while the order is at the
+  pickup.
+- `scanMatch.ts` is a line-for-line copy of the backend's `src/utils/scanMatch.ts`.
+  Change both together.
+
+An order with an External ID is shown by that number, with ours small beside it. Use
+`mainNumber` and `secondNumber` (`src/features/tasks/orderNumber.ts`).
+
+### Chat inside a job
+
+Each order has its own thread between the driver and everyone at dispatch. It is opened
+with **Chat** on the job, or by tapping the push of a message, and is never on the Chat tab.
+
+- **It follows a switch.** Until `GET /api/auth/me` says `orderChat: true` the job keeps its
+  *Text* button. Switch it on (`ORDER_CHAT_ENABLED` on the server) only when every driver has
+  1.2.0: an older build shows no count, so a missed push leaves no trace of the message.
+- **The count** is `chatUnread`, on the job and on its card in the list. Reading the thread
+  clears it.
+- **Back** goes to the job of that order. The screen the driver came from stays under it.
+- **One thread component**, `src/components/chat/ChatThread.tsx`, for this and for the Chat
+  tab. Give it a `key`, so half-typed text never moves from one order's chat to another's.
+- **403 closes the thread** with a message: the order went to another driver, was closed off,
+  or its route was not sent. Any other failed refresh leaves the messages and the half-typed
+  text on screen.
+
+### App version
+
+`version` in `app.config.ts` is the only one the app reads. Every request sends it as
+`X-App-Version`, and the More tab shows it. Raise it for every store release: EAS
+raises only the build number. Builds before 1.1.0 send no version, and they **delete
+waiting proofs on a 426**, so do not set `MIN_DRIVER_APP_VERSION` on the server while
+one of them is still in use.
+
+1.2.0 needs two things. The backend that knows `occurredAt` and `fix` must be **live
+first**: an older one refuses every step and proof that carries them. And the app needs a
+**new native build**, because `expo-image-manipulator` is a native module that older
+builds, development builds too, do not contain.
 
 ### Shift and position
 
@@ -234,8 +358,7 @@ driver** with a 409. Clocking on requests location permission, calls
 
 ## 3. Things that are absent on purpose
 
-- **Chat tab.** `/api/chat` is operator-and-admin only; drivers are excluded by
-  design on the backend. A Chat tab could only ever show a 403.
+- **A job's chat on the Chat tab.** It belongs to the order and is reached from the job.
 - **Vehicle tab.** No table, no endpoint, no data.
 - **Barcode scanning** on the capture screen. There is no field to store a scan
   against, so the button would do nothing that survives the request.
@@ -263,8 +386,12 @@ src/
              endpoints.ts every driver-reachable route, and nothing else
   features/
     tasks/   statusFlow   mirror of the server state machine
+             arrival      the 100 m check before Arrived
              queries      TanStack Query hooks and cache invalidation
+             listedJob    a job not read yet, from the jobs list and the route
     pod/     capture      camera, library, signature → upload files
+             outbox       the queue on disk: steps and proofs
+             sync         sends it, in order, and sorts out what comes back
     location/tracking     background task, permissions, flush
              buffer       offline queue on disk
   state/     AuthProvider Supabase session
@@ -290,7 +417,9 @@ bytes and a Supabase session exceeds it (`src/lib/secureStorage.ts`).
   tab therefore fans out one detail read per job. Fine for a driver's handful of
   stops, and the reads are cached under the same keys the Task screen uses, so
   opening a job from the map is instant. Adding the four columns to that
-  projection would remove the fan-out — a backend change, so it was not made.
+  projection would remove the fan-out — a backend change, so it was not made. The Task
+  screen already uses them when they come (`listedJob.ts`): without them, and without
+  signal, a job that is on no route cannot be marked as arrived before it was opened once.
 - **`items[].weightKg` is a Prisma `Decimal`** and arrives as a JSON *string*
   from the list endpoint but a *number* from the detail endpoint. Both are
   accepted and normalised by `toNumber()` in `src/lib/format.ts`.

@@ -1,6 +1,6 @@
 import { File as FsFile } from 'expo-file-system';
 import { Platform } from 'react-native';
-import { api, ApiError } from './client';
+import { api } from './client';
 import { env } from '@/lib/env';
 import { demoApi } from '@/features/demo/demoApi';
 import { DOCUMENT_SLUG } from './types';
@@ -17,6 +17,7 @@ import type {
   LocationPing,
   ManualStatus,
   Me,
+  OrderChat,
   OrderDocumentKind,
   PickupBatchResult,
   PodLeg,
@@ -25,6 +26,7 @@ import type {
   ShiftResponse,
   StatusBulkResult,
   StopDocuments,
+  TapFix,
   TaskDetail,
 } from './types';
 
@@ -47,11 +49,17 @@ export const getMe = (): Promise<Me> =>
     ? demoApi.getMe()
     : // The zone sits BESIDE `user` in the response, not inside it, so carry it over.
       api
-        .get<{ user: Me; timeZone?: string | null; arrivalRadiusM?: number | null }>('/api/auth/me')
+        .get<{
+          user: Me;
+          timeZone?: string | null;
+          arrivalRadiusM?: number | null;
+          orderChat?: boolean;
+        }>('/api/auth/me')
         .then((r) => ({
           ...r.user,
           timeZone: r.timeZone ?? r.user.timeZone ?? null,
           arrivalRadiusM: r.arrivalRadiusM ?? r.user.arrivalRadiusM ?? null,
+          orderChat: r.orderChat ?? false,
         }));
 
 /**
@@ -119,23 +127,18 @@ export const changeStatus = (
 /* ----------------------------------------------------------------- route */
 
 /**
- * The planned route dispatch last SENT me, or null when there is none.
+ * Every route dispatch SENT me: the unfinished ones first, then today's finished
+ * ones, each with all of its stops.
  *
- * Null is the normal answer, not an error: most drivers have no route most of
- * the time. The server never calls Google for this read, so it is safe to poll.
- * A server from before routes existed answers 404, which means the same thing.
- * Demo mode has no routes.
+ * An empty list is the normal answer, not an error. The server never calls Google
+ * for this read, so it is safe to poll. Demo mode has no routes.
+ *
+ * `/api/routes/me` answers one route only and stays for builds before 1.2.0.
  */
-export const getMyRoute = (): Promise<DriverRoute | null> =>
+export const getMyRoutes = (): Promise<DriverRoute[]> =>
   env.demo
-    ? Promise.resolve(null)
-    : api
-        .get<{ data: DriverRoute | null }>('/api/routes/me')
-        .then((r) => r.data ?? null)
-        .catch((e: unknown) => {
-          if (e instanceof ApiError && e.status === 404) return null;
-          throw e;
-        });
+    ? Promise.resolve([])
+    : api.get<{ data: DriverRoute[] }>('/api/routes/mine').then((r) => r.data ?? []);
 
 /**
  * Move several of my jobs along the same manual step at once — "Start route",
@@ -143,23 +146,26 @@ export const getMyRoute = (): Promise<DriverRoute | null> =>
  *
  * Same four targets as `changeStatus`, and ownership is checked per order on
  * the server. Partial success is a 200: read `failed`, do not catch it.
+ *
+ * `tap` says when and where the driver tapped, for a step the queue sends. With it, a
+ * step that is already done is answered in `alreadyDone` instead of refused.
  */
 export const statusBulk = (
   consignmentIds: string[],
   status: ManualStatus,
-  note?: string,
+  tap: { occurredAt?: string; fix?: TapFix } = {},
 ): Promise<StatusBulkResult> => {
   if (env.demo) {
     return Promise.reject(
       new Error('Route steps need the live server — not available in demo mode.'),
     );
   }
-  const n = note?.trim();
-  // The body is .strict() on the server, so nothing but these three keys.
+  // The body is .strict() on the server, so nothing but these four keys.
   return api.post<StatusBulkResult>('/api/consignments/status-bulk', {
     consignmentIds,
     status,
-    ...(n ? { note: n } : {}),
+    ...(tap.occurredAt ? { occurredAt: tap.occurredAt } : {}),
+    ...(tap.fix ? { fix: tap.fix } : {}),
   });
 };
 
@@ -198,6 +204,8 @@ export const signDocument = async (
   signature: UploadFile,
   /** Printed on the document beside the signature. Optional for queue entries written by older builds. */
   signerName?: string | null,
+  /** When it was signed, for one the queue sends later: it is printed on the document. */
+  occurredAt?: string,
 ): Promise<StopDocuments> => {
   if (env.demo) return demoApi.signDocument(id, kind, leg);
 
@@ -205,6 +213,7 @@ export const signDocument = async (
   form.append('signature', await toFilePart(signature));
   const name = signerName?.trim();
   if (name) form.append('signerName', name);
+  if (occurredAt) form.append('occurredAt', occurredAt);
 
   return api.upload<StopDocuments>(
     `/api/consignments/${id}/documents/${DOCUMENT_SLUG[kind]}/sign/${leg.toLowerCase()}`,
@@ -239,6 +248,9 @@ export interface CaptureProofInput {
   scanCode?: string;
   /** How `scanCode` was entered. Sent only together with a code. */
   scanMethod?: ScanMethod;
+  /** When and where the parcel changed hands. Absent on entries of builds before 1.2.0. */
+  occurredAt?: string;
+  fix?: TapFix;
   /**
    * Makes a retry safe. If the response to the first attempt was lost — the
    * normal outcome on a phone with one bar — replaying the same key returns the
@@ -295,11 +307,13 @@ async function toFilePart(file: UploadFile): Promise<Blob> {
     return new File([blob], file.name, { type: file.type });
   }
 
-  const source = new FsFile(file.uri);
+  // Read here, not while fetch is sending: there an unreadable file is reported as
+  // "no signal", which the outbox waits out for as long as it takes.
+  const bytes = await new FsFile(file.uri).bytes();
   return {
     name: file.name,
     type: file.type,
-    bytes: () => source.bytes(),
+    bytes: async () => bytes,
   } as unknown as Blob;
 }
 
@@ -318,10 +332,15 @@ export async function captureProof({
   note,
   scanCode,
   scanMethod,
+  occurredAt,
+  fix,
   idempotencyKey,
   timeoutMs,
-}: CaptureProofInput) {
-  if (env.demo) return demoApi.captureProof(id, leg, note);
+}: CaptureProofInput): Promise<{ savedToHistory?: boolean }> {
+  if (env.demo) {
+    await demoApi.captureProof(id, leg, note);
+    return {};
+  }
 
   const form = new FormData();
   form.append('photo', await toFilePart(photo));
@@ -337,11 +356,23 @@ export async function captureProof({
     form.append('scanCode', code);
     if (scanMethod) form.append('scanMethod', scanMethod);
   }
+  appendTap(form, { occurredAt, fix });
 
-  return api.upload<{ proof: Proof[] }>(`/api/consignments/${id}/pod/${leg.toLowerCase()}`, form, {
-    headers: { 'Idempotency-Key': idempotencyKey },
-    ...(timeoutMs ? { timeoutMs } : {}),
-  });
+  // `savedToHistory`: dispatch had changed the order, so the proof is kept on record only.
+  return api.upload<{ savedToHistory?: boolean }>(
+    `/api/consignments/${id}/pod/${leg.toLowerCase()}`,
+    form,
+    {
+      headers: { 'Idempotency-Key': idempotencyKey },
+      ...(timeoutMs ? { timeoutMs } : {}),
+    },
+  );
+}
+
+/** Every multipart field is a string, so the position travels as JSON. */
+function appendTap(form: FormData, { occurredAt, fix }: { occurredAt?: string; fix?: TapFix }) {
+  if (occurredAt) form.append('occurredAt', occurredAt);
+  if (fix) form.append('fix', JSON.stringify(fix));
 }
 
 /**
@@ -382,6 +413,9 @@ export interface PickupBatchInput {
   note?: string;
   /** Every order in the handover, each with the code that was scanned for it. */
   orders: BatchOrder[];
+  /** When and where the shipper signed: one moment for the whole handover. */
+  occurredAt?: string;
+  fix?: TapFix;
 }
 
 /**
@@ -426,6 +460,7 @@ export async function pickupBatch(
       })),
     ),
   );
+  appendTap(form, input);
 
   return api.upload<PickupBatchResult>('/api/consignments/pickup-batch', form, {
     headers: { 'Idempotency-Key': idempotencyKey },
@@ -463,6 +498,13 @@ export const recordLocations = (pings: LocationPing[]): Promise<unknown> =>
  */
 export const listConversations = (): Promise<ChatConversationsResponse> =>
   api.get<ChatConversationsResponse>('/api/chat/conversations');
+
+/**
+ * The chat of one of my orders. The server makes it on first use and answers the
+ * same thread every time. 403 once the order is not mine or not open to me.
+ */
+export const openOrderChat = (consignmentId: string): Promise<OrderChat> =>
+  api.post<OrderChat>(`/api/consignments/${consignmentId}/chat`);
 
 /**
  * History, newest first. `before` pages backwards; `after` fetches everything

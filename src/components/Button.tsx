@@ -7,7 +7,7 @@ import {
 } from 'react-native';
 import { color, font, radius, shadow } from '@/theme/tokens';
 import { Icon, type IconName } from './Icon';
-import { Body } from './Text';
+import { Body, Tiny } from './Text';
 
 /**
  * The two buttons the mockups define, plus the disabled state the Complete Task
@@ -125,15 +125,24 @@ interface TileProps {
   onPress: () => void;
   done?: boolean;
   disabled?: boolean;
+  /** Unread count in the corner; nothing at 0. */
+  badge?: number;
 }
 
-export function ActionTile({ label, icon, onPress, done = false, disabled = false }: TileProps) {
+export function ActionTile({
+  label,
+  icon,
+  onPress,
+  done = false,
+  disabled = false,
+  badge = 0,
+}: TileProps) {
   const tint = disabled ? color.faint : done ? color.successText : color.primary;
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={badge > 0 ? `${label}, ${badge} unread` : label}
       accessibilityState={{ disabled, selected: done }}
       onPress={disabled ? undefined : onPress}
       style={({ pressed }) => [
@@ -156,6 +165,11 @@ export function ActionTile({ label, icon, onPress, done = false, disabled = fals
       {done ? (
         <View style={styles.tick}>
           <Icon name="check" size={11} color={color.onPrimary} />
+        </View>
+      ) : null}
+      {badge > 0 ? (
+        <View style={styles.count}>
+          <Tiny style={styles.countLabel}>{badge > 99 ? '99+' : badge}</Tiny>
         </View>
       ) : null}
     </Pressable>
@@ -210,6 +224,22 @@ const styles = StyleSheet.create({
     borderRadius: radius.lg,
   },
   tileLabel: { fontFamily: font.bold, fontSize: 11.5 },
+  // Brand blue like the badge on the Chat tab: a message is not a fault.
+  count: {
+    position: 'absolute',
+    top: -5,
+    right: -5,
+    minWidth: 21,
+    height: 21,
+    paddingHorizontal: 5,
+    borderRadius: 11,
+    backgroundColor: color.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 2,
+    borderColor: color.surface,
+  },
+  countLabel: { fontFamily: font.bold, fontSize: 10, lineHeight: 13, color: color.onPrimary },
   tick: {
     position: 'absolute',
     top: -5,

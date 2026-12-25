@@ -3,6 +3,7 @@ import { StyleSheet, View, type ColorValue } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
 import { useConversations } from '@/features/chat/queries';
+import { useRefusedProofCount } from '@/features/pod/usePendingProof';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -10,9 +11,9 @@ import { color, font, radius } from '@/theme/tokens';
  * no data behind it — shipping it as a dead tab would teach drivers that parts
  * of the app do not work.
  *
- * **Route** is the planned route dispatch sent (`app/(tabs)/routes.tsx`). The
+ * **Routes** lists the planned routes dispatch sent (`app/(tabs)/routes.tsx`). The
  * file is `routes`, not `route`, so its URL cannot clash with the `app/route/`
- * stack of scan, sign and deliver screens.
+ * stack of route, scan, sign and deliver screens.
  *
  * **Chat** is live against `/api/chat`. The router-level gate there is `driver`,
  * and every `/:id` route is guarded by membership rather than role, so a driver
@@ -27,6 +28,7 @@ export default function TabsLayout() {
    */
   const { data: chat } = useConversations();
   const unread = chat?.meta.totalUnread ?? 0;
+  const refusedProofs = useRefusedProofCount();
 
   /*
    * The bar is sized from the device's real bottom inset, not from a guess.
@@ -70,7 +72,7 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="routes"
         options={{
-          title: 'Route',
+          title: 'Routes',
           tabBarIcon: ({ color: tint, focused }) => (
             <TabIcon name="truck" tint={tint} focused={focused} />
           ),
@@ -111,6 +113,9 @@ export default function TabsLayout() {
         name="more"
         options={{
           title: 'More',
+          // Proof the server would not take: the reason is on the More tab.
+          tabBarBadge: refusedProofs > 0 ? refusedProofs : undefined,
+          tabBarBadgeStyle: styles.badge,
           tabBarIcon: ({ color: tint, focused }) => (
             <TabIcon name="menu" tint={tint} focused={focused} />
           ),

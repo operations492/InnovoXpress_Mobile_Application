@@ -8,6 +8,7 @@ import { Icon } from '@/components/Icon';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Mono, Small, Tiny } from '@/components/Text';
+import { isRetryable } from '@/features/pod/sync';
 import { useTask } from '@/features/tasks/queries';
 import { formatWeight, toNumber } from '@/lib/format';
 import { color, font } from '@/theme/tokens';
@@ -36,7 +37,7 @@ export default function ItemsScreen() {
   const insets = useSafeAreaInsets();
   const [counted, setCounted] = useState<Set<string>>(new Set());
 
-  const { data: task, isLoading, isError, error, refetch } = useTask(id);
+  const { data: task, isLoading, error, refetch } = useTask(id);
 
   // Stable identity: `done` below lists it as a dependency, and `?? []` would
   // otherwise hand it a brand-new array on every render.
@@ -62,7 +63,7 @@ export default function ItemsScreen() {
 
       {isLoading ? (
         <LoadingState label="Loading packages…" />
-      ) : isError || !task ? (
+      ) : !task || !isRetryable(error) ? (
         <ErrorState error={error} onRetry={() => void refetch()} />
       ) : (
         <>

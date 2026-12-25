@@ -12,7 +12,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useCallback, useSyncExternalStore } from 'react';
 
-import type { ScanMethod } from '@/api/types';
+import type { DriverRouteStop, ScanMethod } from '@/api/types';
 
 import { normaliseScan } from './scanMatch';
 
@@ -166,6 +166,21 @@ function update(routeId: string, fn: (all: LoadEntries) => LoadEntries): void {
   };
   if (cache.has(routeId)) apply();
   else void load(routeId).then(apply);
+}
+
+/**
+ * Forget the scans of every stop that is not standing at the pickup. Kept, they would show the
+ * parcel as loaded without a scan if dispatch puts its order back on this route.
+ */
+export function keepScansAtPickup(
+  routeId: string,
+  stops: readonly Pick<DriverRouteStop, 'consignmentId' | 'status'>[],
+): void {
+  const gone = new Set(stops.filter((s) => s.status !== 'AT_PICKUP').map((s) => s.consignmentId));
+  update(routeId, (all) => {
+    const kept = Object.entries(all).filter(([id]) => !gone.has(id));
+    return kept.length === Object.keys(all).length ? all : Object.fromEntries(kept);
+  });
 }
 
 // ── entry rules (pure) ───────────────────────────────────────────────────────

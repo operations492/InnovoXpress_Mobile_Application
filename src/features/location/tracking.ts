@@ -3,8 +3,10 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import { recordLocations } from '@/api/endpoints';
-import type { LocationPing } from '@/api/types';
+import type { LocationPing, TapFix } from '@/api/types';
+import * as proofSync from '@/features/pod/sync';
 import { env } from '@/lib/env';
+import { clockOffset, serverTime } from '@/lib/serverClock';
 import * as buffer from './buffer';
 
 /**
@@ -77,7 +79,8 @@ TaskManager.defineTask(LOCATION_TASK, async ({ data, error }) => {
 
   const consignmentId = await buffer.getActiveConsignment();
   await buffer.enqueue(locations.map((l) => toPing(l, consignmentId)));
-  await flush();
+  // Steps and proofs too: their retry timer is suspended while the navigation app is in front.
+  await Promise.all([flush(), proofSync.flushIfDue()]);
 });
 
 /**
@@ -312,31 +315,79 @@ export async function stop(): Promise<void> {
   await flush();
 }
 
+/** How long a tap may wait for the GPS. Underground it never answers at all. */
+const FIX_TIMEOUT_MS = 10_000;
+
 /**
- * A fix taken now, sent to the server before this resolves.
- *
- * For arrival: the server judges the driver's distance from the stop on the
- * last position it received, so the tap on "Arrive" must be preceded by a fix
- * from where the driver is standing — not one from the heartbeat 40 seconds and
- * half a kilometre ago. Goes through the ordinary location endpoint, so it works
- * against a server that predates the arrival rule too.
- *
- * Null when no fix could be had (GPS off, cold start indoors). The upload itself
- * failing is not an error here: the fix stays queued, and the server will say
- * it has no recent position if that is what it is left with.
+ * How old a position may be and still say where the driver stands. Inside the server's
+ * own limit (POSITION_LIVE_SECONDS, 120), so that a fix this accepts is not refused there.
  */
-export async function freshFix(): Promise<Location.LocationObject | null> {
-  if (env.demo) return null;
-  try {
-    const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-    const consignmentId = await buffer.getActiveConsignment();
-    await buffer.enqueue([toPing(current, consignmentId)]);
+const FIX_MAX_AGE_MS = 90_000;
+
+/**
+ * When a position was taken, by our server's clock.
+ *
+ * iOS stamps it with the phone's clock. Android may have stamped it with the satellites', which
+ * needs no correction, and does not say which. The position is a recent one, so of the two
+ * readings the one nearer to now is taken.
+ */
+function fixTime(l: Location.LocationObject, offset: number): string {
+  const byPhone = Math.abs(Date.now() - l.timestamp);
+  const bySatellite = Math.abs(Date.now() + offset - l.timestamp);
+  const isSatellite = Platform.OS === 'android' && bySatellite < byPhone;
+  return serverTime(l.timestamp, isSatellite ? 0 : offset);
+}
+
+/** What a step or a proof carries: the same reading of the sensor as a ping, fewer fields. */
+export function asTapFix(l: Location.LocationObject, offset: number = clockOffset()): TapFix {
+  const { lat, lng, accuracyM } = toPing(l);
+  return {
+    lat,
+    lng,
+    ...(accuracyM === undefined ? {} : { accuracyM }),
+    recordedAt: fixTime(l, offset),
+  };
+}
+
+/** Both ways: on a phone whose clock is behind, an old position can seem to be from the future. */
+function isRecent(l: Location.LocationObject): boolean {
+  return Math.abs(Date.now() - l.timestamp) <= FIX_MAX_AGE_MS;
+}
+
+/** The position the phone already has, for a proof: the driver is not kept waiting for the GPS. */
+export async function lastFix(): Promise<TapFix | undefined> {
+  if (env.demo) return undefined;
+  // Read before the wait, so that it is the correction the time of the tap itself got.
+  const offset = clockOffset();
+  const last = await Location.getLastKnownPositionAsync({ maxAge: FIX_MAX_AGE_MS }).catch(() => null);
+  return last && isRecent(last) ? asTapFix(last, offset) : undefined;
+}
+
+/**
+ * Where the driver is standing now, for an arrival.
+ *
+ * The server judges the distance on this fix, which travels with the step. It goes to
+ * dispatch's map as well, but nothing waits for that: there may be no signal.
+ * Undefined when no fix could be had (GPS off, cold start indoors).
+ *
+ * Android stamps a position with the satellites' clock. On a phone whose own clock is wrong,
+ * the one just asked for then looks hours old, and its time would not fit the proof signed
+ * after it. So it gets the time of the tap. iOS uses the phone's clock, so there it really is old.
+ */
+export async function tapFix(): Promise<TapFix | undefined> {
+  if (env.demo) return undefined;
+  const current = await Promise.race([
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }).catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), FIX_TIMEOUT_MS)),
+  ]);
+  if (!current || (Platform.OS === 'ios' && !isRecent(current))) return lastFix();
+
+  void (async () => {
+    await buffer.enqueue([toPing(current, await buffer.getActiveConsignment())]);
     await flush();
-    return current;
-  } catch (e) {
-    if (__DEV__) console.warn('[loc] fresh fix failed —', e instanceof Error ? e.message : String(e));
-    return null;
-  }
+  })().catch(() => undefined);
+  const fix = asTapFix(current);
+  return isRecent(current) ? fix : { ...fix, recordedAt: serverTime() };
 }
 
 /** One immediate fix, so clocking on puts the driver on the map without waiting. */
