@@ -37,6 +37,9 @@ function haystack(task: DriverTask): string {
   const parts: (string | null | undefined)[] = [
     task.orderNo,
     squash(task.orderNo),
+    // The customer's own number, when they have one. Ours still finds the job.
+    task.clientReference,
+    squash(task.clientReference),
     task.client?.name,
 
     task.senderName,

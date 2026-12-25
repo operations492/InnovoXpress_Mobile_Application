@@ -120,6 +120,11 @@ export function PushNotifications() {
         if (data.conversationId) {
           void qc.invalidateQueries({ queryKey: chatKeys.messages(data.conversationId) });
         }
+        // An order's chat is not on the Chat tab: its badge is on the job.
+        if (data.consignmentId) {
+          void qc.invalidateQueries({ queryKey: keys.task(data.consignmentId) });
+          void qc.invalidateQueries({ queryKey: keys.tasks });
+        }
         return;
       }
 
@@ -153,6 +158,11 @@ export function PushNotifications() {
       if (data.kind === 'chat-message' && data.conversationId) {
         void qc.invalidateQueries({ queryKey: chatKeys.conversations });
         void qc.invalidateQueries({ queryKey: chatKeys.messages(data.conversationId) });
+        if (data.consignmentId) {
+          // `navigate`, so a tap while that chat is open does not stack a second copy.
+          router.navigate({ pathname: '/task/[id]/chat', params: { id: data.consignmentId } });
+          return;
+        }
         router.push(`/chat/${data.conversationId}`);
         return;
       }
@@ -168,7 +178,13 @@ export function PushNotifications() {
         return;
       }
 
-      // A route push opens the Route tab, where its stops are listed.
+      // A route that was sent or changed opens itself.
+      if ((data.kind === 'route-assigned' || data.kind === 'route-updated') && data.routeId) {
+        router.navigate({ pathname: '/route/[routeId]', params: { routeId: data.routeId } });
+        return;
+      }
+
+      // A cancelled route has nothing left to open, so its push goes to the list.
       // A bulk assign, or anything this build does not recognise — a newer
       // server must never strand the driver on whatever screen they were on.
       router.push(isRouteKind(data.kind) ? '/routes' : '/');

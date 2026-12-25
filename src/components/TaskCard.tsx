@@ -1,5 +1,6 @@
 import { Pressable, StyleSheet, View } from 'react-native';
 import type { DriverTask } from '@/api/types';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
 import {
   colorForStatus,
   JOURNEY,
@@ -32,6 +33,7 @@ export function TaskCard({
 }) {
   const now = useNow();
   const accent = colorForStatus(task.status);
+  const ourNumber = secondNumber(task);
   const position = journeyPosition(task.status);
   const totalQty = task.items.reduce((sum, i) => sum + i.qty, 0);
   const totalKg = task.items.reduce((sum, i) => sum + (toNumber(i.weightKg) ?? 0), 0);
@@ -48,7 +50,9 @@ export function TaskCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${task.orderNo}, ${STATUS_LABELS[task.status]}`}
+      accessibilityLabel={`${mainNumber(task)}, ${STATUS_LABELS[task.status]}${
+        task.chatUnread ? `, ${task.chatUnread} unread message${task.chatUnread === 1 ? '' : 's'}` : ''
+      }`}
       onPress={onPress}
       style={({ pressed }) => [styles.card, pressed ? styles.pressed : null]}
     >
@@ -67,6 +71,14 @@ export function TaskCard({
         {task.documentKinds && task.documentKinds.length > 0 ? (
           <View style={styles.clip}>
             <Icon name="paperclip" size={13} color={color.muted} />
+          </View>
+        ) : null}
+
+        {/* Unread messages in this order's chat. Rides along on the list, like the paperwork. */}
+        {task.chatUnread ? (
+          <View style={styles.unread}>
+            <Icon name="message-square" size={11} color={color.onPrimary} />
+            <Tiny style={styles.unreadCount}>{task.chatUnread > 99 ? '99+' : task.chatUnread}</Tiny>
           </View>
         ) : null}
 
@@ -160,9 +172,16 @@ export function TaskCard({
 
         <View style={styles.meta}>
           <Icon name="link" size={15} color={color.muted} />
-          <Mono style={styles.ref} numberOfLines={1}>
-            {task.orderNo}
-          </Mono>
+          <View style={styles.refs}>
+            <Mono style={styles.ref} numberOfLines={1}>
+              {mainNumber(task)}
+            </Mono>
+            {ourNumber ? (
+              <Mono style={styles.refSmall} numberOfLines={1}>
+                {ourNumber}
+              </Mono>
+            ) : null}
+          </View>
         </View>
 
         {task.generalNote ? (
@@ -216,6 +235,16 @@ const styles = StyleSheet.create({
   pressed: { backgroundColor: color.surfaceSoft },
 
   clip: { marginRight: 8 },
+  unread: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+    backgroundColor: color.primary,
+  },
+  unreadCount: { fontFamily: font.bold, fontSize: 10.5, color: color.onPrimary },
   head: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -256,7 +285,9 @@ const styles = StyleSheet.create({
   metaText: { flex: 1, fontSize: 13, color: color.body },
   relative: { fontFamily: font.bold, fontSize: 11.5, color: color.muted },
   late: { color: color.dangerText, fontFamily: font.bold },
-  ref: { flex: 1, fontFamily: font.mono, fontSize: 12, color: color.muted },
+  refs: { flex: 1 },
+  ref: { fontFamily: font.mono, fontSize: 12, color: color.muted },
+  refSmall: { fontFamily: font.mono, fontSize: 10.5, color: color.muted, marginTop: 1 },
 
   note: {
     marginTop: 11,

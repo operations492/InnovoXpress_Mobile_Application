@@ -72,9 +72,14 @@ export interface Me {
   /**
    * How close, in metres, a driver must be to a stop to mark arrival — the
    * server's ARRIVAL_RADIUS_M, sent beside `user` like `timeZone`. Optional: an
-   * older server omits it and the app uses 300.
+   * older server omits it and the app uses 100.
    */
   arrivalRadiusM?: number | null;
+  /**
+   * Whether chat inside an order is switched on, sent beside `user` like
+   * `timeZone`. Until then the job keeps its Text button.
+   */
+  orderChat?: boolean;
   /**
    * A link to the profile photo, already signed and good for about an hour,
    * or null when there is none — which is the normal case.
@@ -107,6 +112,11 @@ export interface TaskItemSummary {
 export interface DriverTask {
   id: string;
   orderNo: string;
+  /**
+   * The customer's own number (External ID). Show it through `mainNumber`, never
+   * directly. Optional because older servers do not send it.
+   */
+  clientReference?: string | null;
   status: ConsignmentStatus;
   priority: Priority;
   taskType: TaskType;
@@ -126,6 +136,12 @@ export interface DriverTask {
   receiverCity: string;
   receiverNotes: string | null;
 
+  /** The two pins, null when the order has none. Absent on servers that do not send them here. */
+  senderLat?: number | null;
+  senderLng?: number | null;
+  receiverLat?: number | null;
+  receiverLng?: number | null;
+
   /*
    * The two ends of the job, and only those two — the list endpoint selects
    * `pickupAfter` and `deliverBefore` and leaves the inner bounds of each window
@@ -143,6 +159,8 @@ export interface DriverTask {
   items: TaskItemSummary[];
   proofs: { leg: PodLeg; capturedAt: string }[];
   nextAction: NextAction;
+  /** Messages from dispatch in this order's chat that I have not read. Absent while chat is off. */
+  chatUnread?: number;
   /**
    * Which paperwork is attached to this order, if any.
    *
@@ -258,6 +276,8 @@ export interface TaskDetail {
   timeline: TimelineEvent[];
   createdAt: string;
   updatedAt: string;
+  /** See `DriverTask.chatUnread`. */
+  chatUnread?: number;
 }
 
 // ------------------------------------------- GET /consignments/:id/pod
@@ -294,6 +314,17 @@ export interface LocationPing {
   consignmentId?: string;
   /** ISO 8601. The device's own clock, so a buffered ping keeps its real time. */
   recordedAt?: string;
+}
+
+/**
+ * Where the phone was when the driver tapped or the customer signed, for a step or a
+ * proof that is sent later. The server's body is strict: these keys and no others.
+ */
+export interface TapFix {
+  lat: number;
+  lng: number;
+  accuracyM?: number;
+  recordedAt: string;
 }
 
 export interface ShiftResponse {
@@ -366,6 +397,14 @@ export interface ChatConversationsResponse {
   meta: { totalUnread: number };
 }
 
+/** POST /consignments/:id/chat — the order's own thread, made on first open. */
+export interface OrderChat {
+  /** The conversation id: messages, files and reading use the ordinary chat calls. */
+  id: string;
+  /** The order's main number. */
+  name: string;
+}
+
 /** Newest first. Cursors are opaque; `nextCursor` pages backwards. */
 export interface ChatMessagesPage {
   data: ChatMessage[];
@@ -431,7 +470,7 @@ export interface StopDocuments {
   documents: OrderDocument[];
 }
 
-// ------------------------------------------------------------ GET /routes/me
+// ---------------------------------------------------------- GET /routes/mine
 
 /**
  * Where an order on a planned route is collected:
@@ -455,6 +494,8 @@ export interface DriverRouteStop {
   seq: number;
   consignmentId: string;
   orderNo: string;
+  /** The company the order is for: tells two orders with the same number apart. */
+  clientName: string;
   status: string;
   receiverName: string | null;
   receiverLine1: string | null;
@@ -464,6 +505,11 @@ export interface DriverRouteStop {
   /** Where the plan put this stop when it was sent. */
   lat: number | null;
   lng: number | null;
+  /**
+   * The receiver's pin as it is now, which the server judges "Arrived" on. Null when the
+   * order has none. Absent on older servers.
+   */
+  pin?: { lat: number; lng: number } | null;
   pickupAfter: string | null;
   pickupBefore: string | null;
   deliverAfter: string | null;
@@ -484,14 +530,23 @@ export interface DriverRouteStop {
 }
 
 /**
- * The driver's planned run — only ever the last version dispatch SENT, never a
- * draft. `null` (from `getMyRoute`) is the normal "no route" answer, not an error.
+ * One of the driver's planned runs — only ever the last version dispatch SENT,
+ * never a draft. A driver can have several, each with its own pickup and stops.
  *
  * A plan gates nothing: every order on it still moves through the same
  * lifecycle as any other job.
  */
 export interface DriverRoute {
   id: string;
+  /** Route 1, 2, 3 … of this driver that day. Never changes, never reused. */
+  routeNo: number;
+  /**
+   * The business day the number belongs to, `YYYY-MM-DD`. A calendar date, not a
+   * moment: `new Date()` on it lands on the day before in Toronto.
+   */
+  routeDate: string;
+  /** COMPLETED routes stay in the list until the end of the day. */
+  status: 'ACTIVE' | 'COMPLETED';
   version: number;
   sentAt: string | null;
   start: { lat: number; lng: number; label: string | null };
@@ -509,6 +564,7 @@ export interface DriverRoute {
 export interface BulkFailure {
   id: string;
   orderNo: string | null;
+  clientReference?: string | null;
   code: string;
   message: string;
 }
@@ -519,7 +575,12 @@ export interface BulkFailure {
  */
 export interface StatusBulkResult {
   status: string;
-  updated: { id: string; orderNo: string | null }[];
+  updated: { id: string; orderNo: string | null; clientReference?: string | null }[];
+  /**
+   * Only for a step sent with `occurredAt`: the order was there or past it already, or
+   * dispatch has changed it since the tap. Nothing moved, and nothing is left to do.
+   */
+  alreadyDone?: { id: string; orderNo: string | null; clientReference?: string | null }[];
   failed: BulkFailure[];
   counts: { requested: number; updated: number; failed: number };
 }
@@ -541,10 +602,20 @@ export interface BatchOrder {
  * One signature + one photo became a pickup proof on every order in
  * `pickedUp`. `replayed` marks an order a retry of the same Idempotency-Key
  * found already done — still a success.
+ *
+ * `savedToHistory` is neither picked up nor refused: dispatch had already changed
+ * the order, so its proof is kept on record and there is nothing left to do here.
+ * Optional because older servers do not send it.
  */
 export interface PickupBatchResult {
   batchId: string;
-  pickedUp: { id: string; orderNo: string | null; replayed: boolean }[];
+  pickedUp: {
+    id: string;
+    orderNo: string | null;
+    clientReference?: string | null;
+    replayed: boolean;
+  }[];
   failed: BulkFailure[];
+  savedToHistory?: { id: string; orderNo: string | null; clientReference?: string | null }[];
   counts: { requested: number; pickedUp: number; failed: number };
 }

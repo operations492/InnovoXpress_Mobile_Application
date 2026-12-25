@@ -1,34 +1,50 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  FlatList,
   Pressable,
   RefreshControl,
-  ScrollView,
   StyleSheet,
   View,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useQueryClient } from '@tanstack/react-query';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { DriverRoute, DriverRouteStop, DriverTask, StatusBulkResult } from '@/api/types';
+import type { DriverRoute, DriverRouteStop, DriverTask, ManualStatus, TapFix } from '@/api/types';
 import { PrimaryButton, SecondaryButton } from '@/components/Button';
 import { Chip } from '@/components/Chip';
 import { showDialog } from '@/components/Dialog';
 import { Icon } from '@/components/Icon';
 import { messageFor } from '@/components/States';
 import { Body, Mono, Small, Tiny } from '@/components/Text';
-import { freshFix } from '@/features/location/tracking';
 import { usePendingProofIds } from '@/features/pod/usePendingProof';
-import { routeKeys, useMyRoute, useStatusBulk } from '@/features/route/queries';
-import { idsInStatus, nextStop, pickupList, stageOf, type RunStage } from '@/features/route/routeRun';
-import { useChangeStatus } from '@/features/tasks/queries';
+import { useMyRoute } from '@/features/route/queries';
+import {
+  idsInStatus,
+  nextStop,
+  pickupLabel,
+  pickupList,
+  pickupStarted,
+  receiverPin,
+  routesBefore,
+  routeTitle,
+  senderPin,
+  stageOf,
+  stopsLeft,
+  type RunStage,
+} from '@/features/route/routeRun';
+import { keepScansAtPickup } from '@/features/route/scanStore';
+import { checkArrival, showNotArrived, useArrivalRadius } from '@/features/tasks/arrival';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
+import { useTakeStep } from '@/features/tasks/queries';
 import { colorForStatus, STATUS_LABELS } from '@/features/tasks/statusFlow';
 import { callNumber, openNavigation } from '@/lib/navigate';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
- * The body of the Route tab: the planned route dispatch has sent.
+ * The body of the route screen (`app/route/[routeId].tsx`): ONE of the routes
+ * dispatch has sent. Which one is fixed by `routeId` and never changes while the
+ * screen is open, however many other routes arrive or finish meanwhile.
  *
  * A route is a PLAN. Nothing here blocks anything — the sequence is a
  * suggestion, every stop still opens its own job screen, and the server's
@@ -36,8 +52,8 @@ import { color, font, radius } from '@/theme/tokens';
  * the bulk steps (start, arrive, leave the pickup) for the shared pickup, and
  * the one stop the driver should be looking at next.
  *
- * Self-contained: it reads the same `['route', 'me']` query the Route and Tasks
- * tabs read, so react-query serves all of them from one request.
+ * Self-contained: it reads the same `['route', 'mine']` query the Routes, Tasks and
+ * Map tabs read, so react-query serves all of them from one request.
  */
 
 /** Statuses at which the goods are already in the van, or past it. */
@@ -47,41 +63,41 @@ const ON_BOARD = new Set(['PICKED_UP', 'EN_ROUTE_TO_DELIVERY', 'AT_DELIVERY', 'D
 const isDeliverable = (status: string) =>
   status === 'EN_ROUTE_TO_DELIVERY' || status === 'AT_DELIVERY';
 
-/*
- * The bulk status type is read off the mutation rather than imported by name,
- * so this file keeps compiling whichever name the shared types settle on.
- */
-type BulkVars = Parameters<ReturnType<typeof useStatusBulk>['mutate']>[0];
-type BulkStatus = BulkVars['status'];
 type TaskStatus = DriverTask['status'];
 
-export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
+const stopKey = (stop: DriverRouteStop) => stop.consignmentId;
+
+export function RouteSection({
+  routeId,
+  style,
+}: {
+  routeId: string;
+  style?: StyleProp<ViewStyle>;
+}) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const queryClient = useQueryClient();
-  const { data: route, refetch, isRefetching } = useMyRoute();
-  const bulk = useStatusBulk();
+  const { route, routes, refetch, isRefetching } = useMyRoute(routeId);
+  const step = useTakeStep();
+  const radiusM = useArrivalRadius();
 
-  // Stops whose proof was captured offline and is still on the phone. The
-  // server still has them short of DELIVERED until the outbox sends, so they
-  // are skipped when choosing the next stop rather than offered again.
+  // Stops delivered with the proof still on the phone. They are not DELIVERED
+  // until the outbox has sent it, so they are skipped when choosing the next
+  // stop rather than offered again.
   const queuedIds = usePendingProofIds();
+
+  // An order can leave the pickup without Finish & sign: from its own job screen, or by dispatch.
+  useEffect(() => {
+    if (route) keepScansAtPickup(route.id, route.stops);
+  }, [route]);
 
   const next =
     route && route.stops.length > 0
-      ? nextStop({ stops: route.stops.filter((s) => !queuedIds.has(s.consignmentId)) })
+      ? // With its status: a route the server closed has no next stop.
+        nextStop({ ...route, stops: route.stops.filter((s) => !queuedIds.has(s.consignmentId)) })
       : null;
-  // Keyed on the stop being looked at; only `mutate` sends anything.
-  const arrive = useChangeStatus(next?.consignmentId ?? '');
-  // Which stop `arrive` is keyed on now, for an arrival that waited on the GPS.
-  // Synced after commit (refs may not be written during render).
   const nextConsignmentId = next?.consignmentId ?? null;
-  const nextId = useRef<string | null>(nextConsignmentId);
-  useEffect(() => {
-    nextId.current = nextConsignmentId;
-  }, [nextConsignmentId]);
 
-  // A fix being taken before an arrival is sent (see `sendFreshFix`).
+  // A position being taken for an arrival (see `arriveAt`).
   const [locating, setLocating] = useState(false);
   const locatingRef = useRef(false);
 
@@ -103,90 +119,69 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
       elsewhere: stops.filter((s) => s.pickupMode === 'ELSEWHERE').length,
       toStart: idsInStatus(pickups, 'ASSIGNED'),
       toArrive: idsInStatus(pickups, 'EN_ROUTE_TO_PICKUP'),
+      atPickup: idsInStatus(pickups, 'AT_PICKUP'),
       loaded: idsInStatus(stops, 'PICKED_UP'),
       queued: stops.filter((s) => s.status !== 'DELIVERED' && queuedIds.has(s.consignmentId))
         .length,
-      // Every order still at the pickup is inside a signed batch queued on the
-      // phone (Finish & sign offline), so there is nothing left to scan here.
-      waiting: (() => {
-        const atPickup = idsInStatus(pickups, 'AT_PICKUP');
-        return atPickup.length > 0 && atPickup.every((id) => queuedIds.has(id));
-      })(),
     };
   }, [route, queuedIds]);
 
+  const open = useCallback((id: string) => router.push(`/task/${id}`), [router]);
+
   if (!route || !view) return null;
 
-  const open = (id: string) => router.push(`/task/${id}`);
+  const started = pickupStarted(route);
 
-  /**
-   * One bulk step over many orders, with whatever the server refused listed
-   * rather than swallowed. Partial success is normal here (an order dispatch
-   * reassigned a minute ago, say), so `then` still runs when anything moved.
-   */
-  const runBulk = (ids: string[], status: BulkStatus, then?: () => void) => {
-    if (ids.length === 0 || bulk.isPending) return;
-
-    bulk.mutate(
-      { ids, status },
-      {
-        onSuccess: async (result) => {
-          if (result.failed.length > 0) {
-            await showDialog({
-              title:
-                result.failed.length === 1
-                  ? 'One order was not updated'
-                  : `${result.failed.length} orders were not updated`,
-              tone: 'warn',
-              message: failureMessage(result, view.byId),
-            });
-          }
-          if (result.updated.length > 0) then?.();
-        },
-        onError: (e) =>
-          void showDialog({
-            title: 'Could not update the route',
-            tone: 'danger',
-            message: messageFor(e),
-          }),
-      },
-    );
+  /** One step for many orders. True once it is saved on the phone, which is all there is to wait for. */
+  const take = async (ids: string[], status: ManualStatus, fix?: TapFix): Promise<boolean> => {
+    const orders = ids.flatMap((id) => {
+      const stop = view.byId.get(id);
+      return stop ? [{ consignmentId: id, orderNo: mainNumber(stop) }] : [];
+    });
+    if (orders.length === 0 || step.isPending) return false;
+    try {
+      await step.mutateAsync({ status, orders, fix });
+      return true;
+    } catch (e) {
+      void showDialog({
+        title: 'Could not update the route',
+        tone: 'danger',
+        message: messageFor(e),
+      });
+      return false;
+    }
   };
 
-  /**
-   * Arrival is geofenced on the server against the last position it received,
-   * and the background service is distance-filtered — a driver parked at the
-   * stop may have sent nothing for minutes. Send a fix taken now first, as the
-   * job screen does. No fix (GPS off, demo) is not fatal: the server's refusal
-   * still reaches the driver. False when another tap is already waiting on one.
-   */
-  const sendFreshFix = async (): Promise<boolean> => {
-    if (locatingRef.current) return false;
+  /** Arrived, for the orders whose own pin is where the driver stands. The rest stay as they are. */
+  const arriveAt = async (stops: DriverRouteStop[], status: 'AT_PICKUP' | 'AT_DELIVERY') => {
+    if (stops.length === 0 || locatingRef.current) return;
     locatingRef.current = true;
     setLocating(true);
     try {
-      await freshFix();
+      const pickup = status === 'AT_PICKUP';
+      const { fix, near, away } = await checkArrival(
+        stops,
+        pickup ? senderPin : receiverPin,
+        radiusM,
+      );
+      await take(near.map(stopKey), status, fix);
+
+      void showNotArrived(away, pickup ? 'pickup' : 'delivery address', stops.length);
     } finally {
       locatingRef.current = false;
       setLocating(false);
     }
-    return true;
-  };
-
-  const arriveAtPickup = async () => {
-    if (view.toArrive.length === 0 || bulk.isPending) return;
-    if (!(await sendFreshFix())) return;
-    runBulk(view.toArrive, 'AT_PICKUP');
   };
 
   const navigateToStart = () => void openNavigation(startDestination(route, view.pickups));
 
   const offerNavigation = async () => {
     const choice = await showDialog({
-      title: 'Route started',
+      // Going back for orders dispatch added is not a new start.
+      title: started ? 'Going to the pickup' : 'Route started',
       tone: 'info',
       icon: 'navigation',
-      message: 'Dispatch can see you are on the way. Open directions to the pickup?',
+      message: 'Open directions to the pickup?',
       actions: [
         { label: 'Navigate to pickup', style: 'primary', value: 'nav' },
         { label: 'Not now', style: 'cancel', value: 'cancel' },
@@ -195,23 +190,35 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
     if (choice === 'nav') navigateToStart();
   };
 
-  const markArrived = async (stop: DriverRouteStop) => {
-    if (arrive.isPending) return;
-    if (!(await sendFreshFix())) return;
-    // `arrive` follows whichever stop is next; that stop may have moved on while the GPS answered.
-    if (nextId.current !== stop.consignmentId) return;
-    arrive.mutate(
-      { status: 'AT_DELIVERY' },
-      {
-        onError: (e) =>
-          void showDialog({
-            title: `Could not update ${stop.orderNo}`,
-            tone: 'danger',
-            message: messageFor(e),
-          }),
-        onSettled: () => void queryClient.invalidateQueries({ queryKey: routeKeys.all }),
-      },
-    );
+  /**
+   * Any route can be started at any time. When another one is still open the driver
+   * is asked first, because a tap on the wrong card tells dispatch he is driving to
+   * the other pickup. It asks, it never blocks.
+   */
+  const startRoute = async () => {
+    const unfinished = routesBefore(route, routes)
+      .map((r) => ({ title: routeTitle(r), left: stopsLeft(r, queuedIds) }))
+      .filter((r) => r.left > 0);
+
+    if (unfinished.length > 0) {
+      const go = `${started ? 'Continue' : 'Start'} ${routeTitle(route)}`;
+      const choice = await showDialog({
+        title: `${go}?`,
+        tone: 'warn',
+        message: unfinished
+          .map((r) => `${r.title} has ${r.left} stop${r.left === 1 ? '' : 's'} left.`)
+          .join('\n'),
+        actions: [
+          { label: go, style: 'primary', value: 'start' },
+          { label: 'Not now', style: 'cancel', value: 'cancel' },
+        ],
+      });
+      if (choice !== 'start') return;
+    }
+
+    // Some orders already at the pickup means the driver is standing there.
+    const here = view.atPickup.length > 0;
+    if ((await take(view.toStart, 'EN_ROUTE_TO_PICKUP')) && !here) void offerNavigation();
   };
 
   const deliver = (stop: DriverRouteStop) =>
@@ -222,7 +229,7 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
       lat: stop.lat,
       lng: stop.lng,
       address: receiverAddress(stop),
-      label: stop.receiverName ?? stop.orderNo,
+      label: stop.receiverName ?? mainNumber(stop),
     });
 
   // The next-stop card also shows outside the delivering stage when a stop is
@@ -237,7 +244,7 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
         <View style={styles.headTitle}>
           <Icon name="truck" size={15} color={color.primary} />
           <Body style={styles.title}>
-            Route · {view.total} stop{view.total === 1 ? '' : 's'}
+            {view.total} stop{view.total === 1 ? '' : 's'}
           </Body>
         </View>
         <Tiny style={styles.progress}>
@@ -245,9 +252,22 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
         </Tiny>
       </View>
 
-      <ScrollView
+      {/* A list, not a scroll view: a route has no stop limit, and only the rows near the screen are drawn. */}
+      <FlatList
         style={styles.scroll}
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 24 }]}
+        data={view.stops}
+        keyExtractor={stopKey}
+        renderItem={({ item, index }) => (
+          <StopRow
+            stop={item}
+            next={item.consignmentId === nextConsignmentId}
+            queued={item.status !== 'DELIVERED' && queuedIds.has(item.consignmentId)}
+            first={index === 0}
+            last={index === view.total - 1}
+            onOpen={open}
+          />
+        )}
         refreshControl={
           <RefreshControl
             refreshing={isRefetching}
@@ -256,56 +276,56 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
             colors={[color.primary]}
           />
         }
-      >
-        <StageBanner
-          stage={view.stage}
-          busy={bulk.isPending || locating}
-          toStart={view.toStart.length}
-          toArrive={view.toArrive.length}
-          loaded={view.loaded.length}
-          elsewhere={view.elsewhere}
-          waiting={view.waiting}
-          onStart={() => runBulk(view.toStart, 'EN_ROUTE_TO_PICKUP', () => void offerNavigation())}
-          onNavigateToStart={navigateToStart}
-          onArrive={() => void arriveAtPickup()}
-          onScan={() => router.push('/route/scan')}
-          onStartDeliveries={() => runBulk(view.loaded, 'EN_ROUTE_TO_DELIVERY')}
-        />
-
-        {view.stage === 'DELIVERING' && !next && view.queued > 0 ? (
-          <Banner
-            icon="upload-cloud"
-            title="Proofs waiting to send"
-            hint={`${view.queued} proof${view.queued === 1 ? ' is' : 's are'} saved on this phone and will send as soon as you have signal. Nothing else to do here.`}
-          />
-        ) : null}
-
-        {showNext && next ? (
-          <NextStopCard
-            stop={next}
-            total={view.total}
-            arriving={arrive.isPending || locating}
-            onNavigate={() => navigateToStop(next)}
-            onArrived={() => void markArrived(next)}
-            onDeliver={() => deliver(next)}
-            onOpen={() => open(next.consignmentId)}
-          />
-        ) : null}
-
-        <Tiny style={styles.listLabel}>Stops in order</Tiny>
-        <View style={styles.list}>
-          {view.stops.map((stop, i) => (
-            <StopRow
-              key={stop.consignmentId}
-              stop={stop}
-              next={next?.consignmentId === stop.consignmentId}
-              queued={stop.status !== 'DELIVERED' && queuedIds.has(stop.consignmentId)}
-              last={i === view.stops.length - 1}
-              onPress={() => open(stop.consignmentId)}
+        ListHeaderComponent={
+          <View style={styles.top}>
+            <StageBanner
+              stage={view.stage}
+              busy={step.isPending || locating}
+              started={started}
+              toStart={view.toStart.length}
+              toArrive={view.toArrive.length}
+              atPickup={view.atPickup.length}
+              loaded={view.loaded.length}
+              notDelivered={view.total - view.delivered}
+              elsewhere={view.elsewhere}
+              onStart={() => void startRoute()}
+              onNavigateToStart={navigateToStart}
+              onArrive={() =>
+                void arriveAt(
+                  view.pickups.filter((s) => s.status === 'EN_ROUTE_TO_PICKUP'),
+                  'AT_PICKUP',
+                )
+              }
+              onScan={() =>
+                router.push({ pathname: '/route/scan', params: { routeId: route.id } })
+              }
+              onStartDeliveries={() => void take(view.loaded, 'EN_ROUTE_TO_DELIVERY')}
             />
-          ))}
-        </View>
-      </ScrollView>
+
+            {view.stage === 'DELIVERING' && !next && view.queued > 0 ? (
+              <Banner
+                icon="upload-cloud"
+                title="Proofs waiting to send"
+                hint={`${view.queued} proof${view.queued === 1 ? ' is' : 's are'} saved on this phone and will send as soon as you have signal. Nothing else to do here.`}
+              />
+            ) : null}
+
+            {showNext && next ? (
+              <NextStopCard
+                stop={next}
+                total={view.total}
+                arriving={step.isPending || locating}
+                onNavigate={() => navigateToStop(next)}
+                onArrived={() => void arriveAt([next], 'AT_DELIVERY')}
+                onDeliver={() => deliver(next)}
+                onOpen={() => open(next.consignmentId)}
+              />
+            ) : null}
+
+            <Tiny style={styles.listLabel}>Stops in order</Tiny>
+          </View>
+        }
+      />
     </View>
   );
 }
@@ -314,16 +334,20 @@ export function RouteSection({ style }: { style?: StyleProp<ViewStyle> }) {
  * The one thing to do next, as one primary button.
  *
  * The stage comes from `stageOf`; the secondary buttons are escape hatches for
- * the cases a plan does not survive contact with (a parcel left behind).
+ * the cases a plan does not survive contact with (a parcel left behind). Dispatch can
+ * add orders to a route that is already running, so there may be parcels on board, or
+ * orders half scanned, in every stage before the last: their buttons stay in reach.
  */
 function StageBanner({
   stage,
   busy,
+  started,
   toStart,
   toArrive,
+  atPickup,
   loaded,
+  notDelivered,
   elsewhere,
-  waiting,
   onStart,
   onNavigateToStart,
   onArrive,
@@ -332,12 +356,14 @@ function StageBanner({
 }: {
   stage: RunStage;
   busy: boolean;
+  /** The route is already running, so orders still to start were added to it. */
+  started: boolean;
   toStart: number;
   toArrive: number;
+  atPickup: number;
   loaded: number;
+  notDelivered: number;
   elsewhere: number;
-  /** Every AT_PICKUP stop is inside a pickup batch queued on the phone. */
-  waiting: boolean;
   onStart: () => void;
   onNavigateToStart: () => void;
   onArrive: () => void;
@@ -349,14 +375,32 @@ function StageBanner({
       ? ` ${elsewhere} order${elsewhere === 1 ? ' is' : 's are'} collected elsewhere — open ${elsewhere === 1 ? 'it' : 'them'} from the list.`
       : '';
 
+  const startDeliveries =
+    loaded > 0 ? (
+      <SecondaryButton
+        label={`Start deliveries (${loaded} loaded)`}
+        icon="arrow-right"
+        onPress={onStartDeliveries}
+      />
+    ) : null;
+
   if (stage === 'NOT_STARTED') {
     return (
       <Banner
         icon="truck"
-        title="Ready to start"
+        title={started ? 'More to collect' : 'Ready to start'}
         hint={`${toStart} order${toStart === 1 ? '' : 's'} to collect at the pickup.${elsewhereNote}`}
       >
-        <PrimaryButton label="Start route" icon="truck" loading={busy} onPress={onStart} />
+        <PrimaryButton
+          label={started ? 'Go to the pickup' : 'Start route'}
+          icon="truck"
+          loading={busy}
+          onPress={onStart}
+        />
+        {atPickup > 0 ? (
+          <SecondaryButton label="Scan & load" icon="maximize" onPress={onScan} />
+        ) : null}
+        {startDeliveries}
       </Banner>
     );
   }
@@ -370,20 +414,12 @@ function StageBanner({
       >
         <PrimaryButton label="Arrived at pickup" icon="map-pin" loading={busy} onPress={onArrive} />
         <SecondaryButton label="Navigate to pickup" icon="navigation" onPress={onNavigateToStart} />
+        {startDeliveries}
       </Banner>
     );
   }
 
   if (stage === 'AT_PICKUP') {
-    if (waiting) {
-      return (
-        <Banner
-          icon="upload-cloud"
-          title="Pickup saved on phone"
-          hint="The signed pickup sends as soon as you have signal. Start deliveries appears once it lands."
-        />
-      );
-    }
     return (
       <Banner
         icon="package"
@@ -391,14 +427,8 @@ function StageBanner({
         hint="Scan each parcel as it goes into the van, then sign once for all of them."
       >
         <PrimaryButton label="Scan & load" icon="maximize" onPress={onScan} />
-        {loaded > 0 ? (
-          <SecondaryButton
-            label={`Start deliveries (${loaded} loaded)`}
-            icon="arrow-right"
-            onPress={onStartDeliveries}
-          />
-        ) : null}
-        {/* Arrival is geofenced per order; retry the ones the server refused. */}
+        {startDeliveries}
+        {/* Arrival is judged per order, each on its own pin; this is for the ones left out. */}
         {toArrive > 0 ? (
           <SecondaryButton
             label={`Arrived at pickup (${toArrive} left)`}
@@ -433,7 +463,12 @@ function StageBanner({
       <Banner
         icon="check-circle"
         title="Route complete"
-        hint="Every stop on this route is delivered."
+        hint={
+          // Only an order dispatch restarted after the route closed can still be open.
+          notDelivered > 0
+            ? 'This route is closed. Orders still open are on the Tasks tab or on another route.'
+            : 'Every stop on this route is delivered.'
+        }
         done
       />
     );
@@ -487,6 +522,7 @@ function NextStopCard({
 }) {
   const address = receiverAddress(stop);
   const phone = stop.receiverPhone;
+  const ourNumber = secondNumber(stop);
 
   return (
     <View style={styles.next}>
@@ -497,8 +533,13 @@ function NextStopCard({
             Next stop · {stop.seq} of {total}
           </Tiny>
           <Mono style={styles.nextOrder} numberOfLines={1}>
-            {stop.orderNo}
+            {mainNumber(stop)}
           </Mono>
+          {ourNumber ? (
+            <Mono style={styles.ourNumber} numberOfLines={1}>
+              {ourNumber}
+            </Mono>
+          ) : null}
         </View>
         <Chip
           label={statusLabel(stop.status)}
@@ -547,21 +588,26 @@ function NextStopCard({
   );
 }
 
-function StopRow({
+/** Memoised: a poll or a tap redraws the section, and only the rows that changed need it. */
+const StopRow = memo(function StopRow({
   stop,
   next,
   queued,
+  first,
   last,
-  onPress,
+  onOpen,
 }: {
   stop: DriverRouteStop;
   next: boolean;
   /** A proof for this stop is captured but still on the phone. */
-  queued?: boolean;
+  queued: boolean;
+  first: boolean;
   last: boolean;
-  onPress: () => void;
+  onOpen: (consignmentId: string) => void;
 }) {
   const address = receiverAddress(stop);
+  const number = mainNumber(stop);
+  const ourNumber = secondNumber(stop);
   const done = stop.status === 'DELIVERED';
   const elsewhere =
     stop.pickupMode === 'ELSEWHERE'
@@ -571,10 +617,11 @@ function StopRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Stop ${stop.seq}, ${stop.orderNo}, ${statusLabel(stop.status)}`}
-      onPress={onPress}
+      accessibilityLabel={`Stop ${stop.seq}, ${number}, ${queued ? 'Sending' : statusLabel(stop.status)}`}
+      onPress={() => onOpen(stop.consignmentId)}
       style={({ pressed }) => [
         styles.row,
+        first ? styles.rowFirst : null,
         last ? styles.rowLast : null,
         next ? styles.rowNext : null,
         pressed ? styles.rowPressed : null,
@@ -583,7 +630,7 @@ function StopRow({
       <SeqBadge seq={stop.seq} active={next} done={done} />
       <View style={styles.rowText}>
         <Body style={[styles.rowName, done ? styles.rowNameDone : null]} numberOfLines={1}>
-          {stop.receiverName ?? stop.orderNo}
+          {stop.receiverName ?? number}
         </Body>
         {address ? (
           <Tiny style={styles.rowAddress} numberOfLines={1}>
@@ -597,28 +644,37 @@ function StopRow({
         ) : null}
         <View style={styles.rowMeta}>
           <Mono style={styles.rowOrder} numberOfLines={1}>
-            {stop.orderNo}
+            {number}
           </Mono>
-          <View
-            style={[styles.dot, { backgroundColor: colorForStatus(stop.status as TaskStatus) }]}
-          />
-          <Tiny style={styles.rowStatus} numberOfLines={1}>
-            {statusLabel(stop.status)}
-          </Tiny>
+          {/* In place of the status, as on the job card: the stop is done, the server does not know yet. */}
+          {queued ? (
+            <>
+              <Icon name="upload-cloud" size={12} color={color.warn} />
+              <Tiny style={styles.rowSending} numberOfLines={1}>
+                Sending
+              </Tiny>
+            </>
+          ) : (
+            <>
+              <View
+                style={[styles.dot, { backgroundColor: colorForStatus(stop.status as TaskStatus) }]}
+              />
+              <Tiny style={styles.rowStatus} numberOfLines={1}>
+                {statusLabel(stop.status)}
+              </Tiny>
+            </>
+          )}
         </View>
-        {queued ? (
-          <View style={styles.rowQueued}>
-            <Icon name="upload-cloud" size={12} color={color.warn} />
-            <Tiny style={styles.rowQueuedText} numberOfLines={1}>
-              Proof saved on phone, sending
-            </Tiny>
-          </View>
+        {ourNumber ? (
+          <Mono style={styles.ourNumber} numberOfLines={1}>
+            {ourNumber}
+          </Mono>
         ) : null}
       </View>
       <Icon name="chevron-right" size={16} color={color.faint} />
     </Pressable>
   );
-}
+});
 
 function SeqBadge({ seq, active, done }: { seq: number; active?: boolean; done?: boolean }) {
   return (
@@ -657,30 +713,13 @@ function receiverAddress(stop: DriverRouteStop): string {
  */
 function startDestination(route: DriverRoute, pickups: DriverRouteStop[]) {
   const at = pickups.find((s) => s.pickupMode === 'START') ?? pickups[0];
-  const label = route.start.label ?? at?.sender.name ?? 'Pickup';
+  const label = pickupLabel(route);
   return {
     lat: route.start.lat,
     lng: route.start.lng,
     address: joinParts(at?.sender.line1, at?.sender.city) || label,
     label,
   };
-}
-
-/** The refusals, named by order number — the server leaves it null on a "not yours". */
-function failureMessage(result: StatusBulkResult, byId: Map<string, DriverRouteStop>): string {
-  const shown = result.failed.slice(0, 6).map((f) => {
-    const orderNo = f.orderNo ?? byId.get(f.id)?.orderNo ?? 'An order';
-    return `${orderNo}: ${f.message}`;
-  });
-  const more = result.failed.length - shown.length;
-
-  return [
-    `${result.counts.updated} of ${result.counts.requested} updated.`,
-    ...shown,
-    more > 0 ? `…and ${more} more.` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
 }
 
 const styles = StyleSheet.create({
@@ -700,12 +739,21 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: color.line,
   },
-  headTitle: { flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1 },
+  headTitle: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   title: { fontFamily: font.bold, color: color.ink },
-  progress: { fontFamily: font.monoMedium, fontSize: 11, color: color.muted },
+  progress: {
+    fontFamily: font.monoMedium,
+    fontSize: 11,
+    color: color.muted,
+    // Three-digit counts do not fit one line on a narrow phone.
+    flexShrink: 1,
+    textAlign: 'right',
+  },
 
   scroll: { flex: 1 },
-  content: { padding: 14, gap: 12 },
+  content: { padding: 14 },
+  /** Everything above the stops, in the list's header. */
+  top: { gap: 12, marginBottom: 12 },
 
   banner: {
     padding: 14,
@@ -743,23 +791,25 @@ const styles = StyleSheet.create({
   pressed: { opacity: 0.7 },
 
   listLabel: { fontFamily: font.semibold, color: color.muted, marginTop: 2 },
-  list: {
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: color.line,
-    backgroundColor: color.surface,
-    overflow: 'hidden',
-  },
+  /** Each row draws its part of the card's edge, because a list has no box around its rows. */
   row: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
     borderBottomWidth: 1,
-    borderBottomColor: color.line,
+    borderColor: color.line,
+    backgroundColor: color.surface,
   },
-  rowLast: { borderBottomWidth: 0 },
+  rowFirst: {
+    borderTopWidth: 1,
+    borderTopLeftRadius: radius.md,
+    borderTopRightRadius: radius.md,
+  },
+  rowLast: { borderBottomLeftRadius: radius.md, borderBottomRightRadius: radius.md },
   rowNext: { backgroundColor: color.primarySoft },
   rowPressed: { backgroundColor: color.surfaceSoft },
   rowText: { flex: 1, gap: 2 },
@@ -768,10 +818,12 @@ const styles = StyleSheet.create({
   rowAddress: { color: color.body },
   rowElsewhere: { color: color.warn, fontFamily: font.medium },
   rowMeta: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 1 },
-  rowOrder: { fontSize: 11, color: color.muted },
+  // Shrinks: a customer's own number can be far longer than ours.
+  rowOrder: { fontSize: 11, color: color.muted, flexShrink: 1 },
   rowStatus: { fontSize: 11, color: color.muted, flexShrink: 1 },
-  rowQueued: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 1 },
-  rowQueuedText: { fontSize: 11, color: color.warn, fontFamily: font.medium, flexShrink: 1 },
+  rowSending: { fontSize: 11, color: color.warn, fontFamily: font.medium, flexShrink: 1 },
+  /** Our number under the customer's own one. */
+  ourNumber: { fontSize: 10, color: color.muted },
   dot: { width: 7, height: 7, borderRadius: 4 },
 
   seq: {

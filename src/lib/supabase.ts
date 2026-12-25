@@ -6,6 +6,21 @@ import { secureSessionStorage } from './secureStorage';
 import { demoAuth } from '@/features/demo/demoAuth';
 
 /**
+ * Longest one call to the sign-in service may take.
+ *
+ * The client shares a running token refresh between everybody who asks for the token, so one the
+ * network swallowed would stop every request of this app until it is restarted. The timer is left
+ * running after the answer has started, because reading the answer can stall as well; stopping a
+ * finished request does nothing.
+ */
+const AUTH_TIMEOUT_MS = 15_000;
+const fetchInTime: typeof fetch = (input, init) => {
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), AUTH_TIMEOUT_MS);
+  return fetch(input, { ...init, signal: controller.signal });
+};
+
+/**
  * The app signs in against Supabase directly — the API has no POST /login by
  * design. Supabase mints an ES256 token; the Express backend only verifies it
  * against the project JWKS. So this client is the whole of authentication.
@@ -26,6 +41,7 @@ export const supabase = (
           // on makes the client poke at `window.location`, which does not exist.
           detectSessionInUrl: false,
         },
+        global: { fetch: fetchInTime },
       })
 ) as SupabaseClient;
 

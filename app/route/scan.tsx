@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
+  FlatList,
   KeyboardAvoidingView,
   Linking,
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   TextInput,
   Vibration,
   View,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { DriverRouteStop, ScanMethod } from '@/api/types';
@@ -23,13 +23,21 @@ import { ScreenHeader } from '@/components/ScreenHeader';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Mono, Small, Tiny } from '@/components/Text';
 import { useMyRoute } from '@/features/route/queries';
-import { pickupList } from '@/features/route/routeRun';
-import { findScanTargets, normaliseScan } from '@/features/route/scanMatch';
+import { pickupList, routeTitle } from '@/features/route/routeRun';
+import {
+  findScanTargetsOnRoutes,
+  normaliseScan,
+  type RouteScanTarget,
+} from '@/features/route/scanMatch';
 import { isComplete, useLoadScans, type LoadEntry } from '@/features/route/scanStore';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
- * Load scan — the route's shared pickup, one parcel at a time.
+ * Load scan — one route's shared pickup, one parcel at a time.
+ *
+ * The route comes with the link and stays the same for the whole visit. Two routes
+ * can load at one dock, and each is scanned and signed for on its own.
  *
  * Every order on the pickup list that is AT_PICKUP is listed; each parcel the
  * driver scans is matched to its order on the phone (the same rules the server
@@ -75,8 +83,6 @@ const BUZZ: Record<Tone, number | number[]> = {
   bad: [0, 220, 110, 220],
 };
 
-type Target = ReturnType<typeof findScanTargets>[number];
-
 const VIA_LABEL: Record<string, string> = {
   PIECE: 'piece label',
   ORDER: 'docket',
@@ -110,20 +116,32 @@ function progressText(stop: DriverRouteStop, entry: LoadEntry | undefined): stri
   return `${scannedPieces(entry)} of ${plural(stop.pieces, 'piece')} scanned`;
 }
 
-/** One target per order: a code can match an order by more than one rule. */
-function uniqueByOrder(targets: Target[]): Target[] {
-  const seen = new Set<string>();
-  const out: Target[] = [];
-  for (const t of targets) {
-    if (seen.has(t.stop.consignmentId)) continue;
-    seen.add(t.stop.consignmentId);
-    out.push(t);
-  }
-  return out;
+/**
+ * The orders this parcel could be, this pickup's (`here`) first.
+ *
+ * Two companies can use the same number, so a number counts on any order not
+ * delivered yet, on any route. An item Reference is on many orders on purpose: it
+ * counts elsewhere only when it fits an order here too, and never for a parcel that
+ * is already on the van.
+ */
+function ordersItCouldBe(found: RouteScanTarget[], here: ReadonlySet<string>): RouteScanTarget[] {
+  const isHere = (t: RouteScanTarget) => here.has(t.stop.consignmentId);
+  const mine = found.filter(isHere);
+  const others = found.filter((t) => {
+    if (isHere(t)) return false;
+    if (t.via === 'ITEM_REF') return mine.length > 0 && !LOADED.has(t.stop.status);
+    return t.stop.status !== 'DELIVERED';
+  });
+  return [...mine, ...others];
+}
+
+/** Company and receiver, because the number alone can be on two parcels. */
+function choiceLabel(stop: DriverRouteStop): string {
+  return [mainNumber(stop), stop.clientName, stop.receiverName].filter(Boolean).join(' · ');
 }
 
 function listOrders(stops: DriverRouteStop[]): string {
-  const shown = stops.slice(0, 4).map((s) => s.orderNo);
+  const shown = stops.slice(0, 4).map(mainNumber);
   const more = stops.length - shown.length;
   return more > 0 ? `${shown.join(', ')} and ${more} more` : shown.join(', ');
 }
@@ -132,8 +150,10 @@ export default function RouteLoadScanScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  const { data: route, isLoading, isError, error, refetch } = useMyRoute();
-  const loads = useLoadScans(route?.id);
+  const { routeId } = useLocalSearchParams<{ routeId: string }>();
+  const { route, routes, isLoading, isError, error, refetch } = useMyRoute(routeId);
+  // By the id in the link, not `route?.id`: a scan must not be lost while the route is re-read.
+  const loads = useLoadScans(routeId);
   const [permission, requestPermission] = useCameraPermissions();
 
   /*
@@ -194,48 +214,65 @@ export default function RouteLoadScanScreen() {
     setFlash({ tone, text });
   }, []);
 
+  /**
+   * Say WHY a parcel is not on this list when a route knows it, because "not on
+   * your list" for a parcel that is on one sends a driver to dispatch for nothing.
+   */
+  const explain = useCallback(
+    (target: RouteScanTarget | undefined) => {
+      if (!target) {
+        say('bad', 'Not on your pickup list');
+        return;
+      }
+      const { stop } = target;
+      const number = mainNumber(stop);
+      const loaded = LOADED.has(stop.status);
+      if (target.route.id !== routeId) {
+        say(
+          'bad',
+          `This parcel is on ${routeTitle(target.route)} (${number})` +
+            (loaded ? ' and is already picked up' : ''),
+        );
+      } else if (loaded) {
+        say('warn', `${number} is already picked up`);
+      } else if (stop.pickupMode === 'ELSEWHERE') {
+        say(
+          'bad',
+          `Not on your pickup list. Collect ${number} at ` +
+            `${stop.sender.line1 ?? 'its own pickup address'}`,
+        );
+      } else {
+        say('bad', `${number} is not at the pickup yet — mark the route arrived first`);
+      }
+    },
+    [routeId, say],
+  );
+
   const handleCode = useCallback(
     async (raw: string, method: ScanMethod) => {
       if (!route || !loads.ready) return;
       const code = normaliseScan(raw);
       if (!code) return;
 
-      const hits = uniqueByOrder(findScanTargets(code, stops));
+      const here = new Set(stops.map((s) => s.consignmentId));
+      const found = findScanTargetsOnRoutes(code, routes, route.id);
+      const hits = ordersItCouldBe(found, here);
 
       if (hits.length === 0) {
-        // Say WHY it is not here when the route knows the parcel, because "not
-        // on your list" for a parcel that is on the route sends a driver to
-        // dispatch for nothing.
-        const other = findScanTargets(code, route.stops)[0];
-        if (!other) {
-          say('bad', 'Not on your pickup list');
-        } else if (LOADED.has(other.stop.status)) {
-          say('warn', `${other.stop.orderNo} is already picked up`);
-        } else if (other.stop.pickupMode === 'ELSEWHERE') {
-          say(
-            'bad',
-            `Not on your pickup list. Collect ${other.stop.orderNo} at ` +
-              `${other.stop.sender.line1 ?? 'its own pickup address'}`,
-          );
-        } else {
-          say('bad', `${other.stop.orderNo} is not at the pickup yet — mark the route arrived first`);
-        }
+        explain(found.find((t) => !LOADED.has(t.stop.status)) ?? found[0]);
         return;
       }
 
-      let hit: Target | undefined = hits[0];
+      let hit: RouteScanTarget | undefined = hits[0];
       if (hits.length > 1) {
         holdRef.current = true;
         try {
           const choice = await showDialog({
             title: 'Which order is this?',
             icon: 'package',
-            message: `${code} matches ${hits.length} orders on this pickup. Pick the one on the parcel.`,
+            message: `${code} matches ${hits.length} orders. Pick the one on the parcel.`,
             actions: [
-              ...hits.map((h) => ({
-                label: h.stop.receiverName ? `${h.stop.orderNo} · ${h.stop.receiverName}` : h.stop.orderNo,
-                value: h.stop.consignmentId,
-              })),
+              ...hits.map((h) => ({ label: choiceLabel(h.stop), value: h.stop.consignmentId })),
               { label: 'Cancel', style: 'cancel' as const, value: 'cancel' },
             ],
           });
@@ -248,8 +285,13 @@ export default function RouteLoadScanScreen() {
         }
       }
       if (!hit) return;
+      if (!here.has(hit.stop.consignmentId)) {
+        explain(hit);
+        return;
+      }
 
       const { stop, piece, via } = hit;
+      const number = mainNumber(stop);
       const entry = loads.entries[stop.consignmentId];
       const repeat =
         piece !== null
@@ -257,7 +299,7 @@ export default function RouteLoadScanScreen() {
           : Boolean(entry && (entry.codes.includes(code) || isReady(entry, stop.pieces)));
 
       if (repeat) {
-        say('warn', `Already scanned — ${stop.orderNo}${piece !== null ? ` piece ${piece}` : ''}`);
+        say('warn', `Already scanned — ${number}${piece !== null ? ` piece ${piece}` : ''}`);
         return;
       }
 
@@ -266,11 +308,14 @@ export default function RouteLoadScanScreen() {
       say(
         'ok',
         piece !== null
-          ? `${stop.orderNo} — piece ${piece} of ${stop.pieces}`
-          : `${stop.orderNo} — whole order (${VIA_LABEL[via] ?? 'code'})`,
+          ? `${number} — piece ${piece} of ${stop.pieces}`
+          : stop.pieces > 1
+            ? // The code names the order, not a box: only the driver can see that every box is here.
+              `${number} — Whole order, ${stop.pieces} pieces: check all are here`
+            : `${number} — whole order (${VIA_LABEL[via] ?? 'code'})`,
       );
     },
-    [route, loads, stops, say],
+    [route, routes, loads, stops, say, explain],
   );
 
   const onScanned = useCallback(
@@ -307,7 +352,7 @@ export default function RouteLoadScanScreen() {
       let keepHold = false;
       try {
         const choice = await showDialog({
-          title: stop.orderNo,
+          title: mainNumber(stop),
           icon: 'package',
           message: entry ? progressText(stop, entry) : 'Nothing scanned for this order yet.',
           actions: [
@@ -319,7 +364,7 @@ export default function RouteLoadScanScreen() {
 
         if (choice === 'remove') {
           loads.remove(stop.consignmentId);
-          setFlash({ tone: 'warn', text: `${stop.orderNo} — scans removed` });
+          setFlash({ tone: 'warn', text: `${mainNumber(stop)} — scans removed` });
           return;
         }
         if (choice !== 'short') return;
@@ -365,7 +410,10 @@ export default function RouteLoadScanScreen() {
     (count: number, reason: string) => {
       if (!shortFor) return;
       loads.markShort(shortFor.consignmentId, count, reason);
-      setFlash({ tone: 'warn', text: `${shortFor.orderNo} marked short — taking ${count} of ${shortFor.pieces}` });
+      setFlash({
+        tone: 'warn',
+        text: `${mainNumber(shortFor)} marked short — taking ${count} of ${shortFor.pieces}`,
+      });
       closeShort();
     },
     [shortFor, loads, closeShort],
@@ -401,22 +449,34 @@ export default function RouteLoadScanScreen() {
       }
     }
 
-    router.push('/route/sign');
-  }, [readyCount, stops, loads.entries, router]);
+    router.push({ pathname: '/route/sign', params: { routeId } });
+  }, [readyCount, stops, loads.entries, router, routeId]);
+
+  /** Named rather than `back()`, which could land on another route or on the Tasks tab. */
+  const leave = () => {
+    const to = route
+      ? { pathname: '/route/[routeId]' as const, params: { routeId: route.id } }
+      : ('/routes' as const);
+    if (router.canDismiss()) router.dismissTo(to);
+    else router.replace(to);
+  };
+
+  const tag = route ? routeTitle(route) : 'Route';
 
   if (isLoading) {
     return (
       <View style={[styles.screen, { paddingTop: insets.top }]}>
-        <ScreenHeader title="Load scan" tag="Route" />
+        <ScreenHeader title="Load scan" tag={tag} />
         <LoadingState />
       </View>
     );
   }
 
-  if (isError) {
+  // A failed refresh is not a reason to take the scanner away: only with nothing to show.
+  if (isError && !route) {
     return (
       <View style={[styles.screen, { paddingTop: insets.top }]}>
-        <ScreenHeader title="Load scan" tag="Route" />
+        <ScreenHeader title="Load scan" tag={tag} />
         <ErrorState error={error} onRetry={() => void refetch()} />
       </View>
     );
@@ -425,22 +485,22 @@ export default function RouteLoadScanScreen() {
   if (!route || stops.length === 0) {
     return (
       <View style={[styles.screen, { paddingTop: insets.top }]}>
-        <ScreenHeader title="Load scan" tag="Route" />
+        <ScreenHeader title="Load scan" tag={tag} />
         <EmptyState
           icon="package"
-          title={route ? 'Nothing to load here' : 'No route'}
+          title={route ? 'Nothing to load here' : 'This route is no longer on your phone'}
           message={
             route
               ? 'Orders appear here once the route is marked arrived at the pickup. Orders already ' +
                 'picked up are not listed.'
-              : 'Dispatch has not sent you a route.'
+              : 'Dispatch cancelled or changed it, or it was finished on an earlier day.'
           }
         />
         <View style={[styles.emptyAction, { paddingBottom: insets.bottom + 16 }]}>
           <SecondaryButton
-            label="Back to route"
+            label={route ? 'Back to route' : 'Back to routes'}
             icon="arrow-left"
-            onPress={() => (router.canGoBack() ? router.back() : router.replace('/routes'))}
+            onPress={leave}
           />
         </View>
       </View>
@@ -499,7 +559,7 @@ export default function RouteLoadScanScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={insets.top}
     >
-      <ScreenHeader title="Load scan" tag="Route" />
+      <ScreenHeader title="Load scan" tag={tag} />
 
       <View style={styles.cameraBox}>{camera}</View>
 
@@ -606,16 +666,21 @@ export default function RouteLoadScanScreen() {
         <Tiny style={styles.countHint}>Long-press an order for more</Tiny>
       </View>
 
-      <ScrollView style={styles.list} keyboardShouldPersistTaps="handled">
-        {stops.map((stop) => (
+      {/* A list, not a scroll view: a route has no stop limit, and every scan draws the rows again. */}
+      <FlatList
+        style={styles.list}
+        keyboardShouldPersistTaps="handled"
+        data={stops}
+        extraData={loads.entries}
+        keyExtractor={(stop) => stop.consignmentId}
+        renderItem={({ item: stop }) => (
           <LoadRow
-            key={stop.consignmentId}
             stop={stop}
             entry={loads.entries[stop.consignmentId]}
             onLongPress={() => void openRow(stop)}
           />
-        ))}
-      </ScrollView>
+        )}
+      />
 
       <View style={[styles.saveBar, { paddingBottom: insets.bottom + 12 }]}>
         <PrimaryButton
@@ -654,6 +719,7 @@ function LoadRow({
   const started = !ready && (scanned > 0 || (entry?.codes.length ?? 0) > 0);
   const shown = entry?.short ? entry.short.count : ready ? stop.pieces : scanned;
   const receiver = [stop.receiverName, stop.receiverCity].filter(Boolean).join(' · ');
+  const ourNumber = secondNumber(stop);
 
   return (
     <Pressable
@@ -672,9 +738,16 @@ function LoadRow({
       </View>
       <View style={styles.rowBody}>
         <View style={styles.rowTop}>
-          <Mono style={styles.orderNo}>{stop.orderNo}</Mono>
+          <Mono style={styles.orderNo} numberOfLines={1}>
+            {mainNumber(stop)}
+          </Mono>
           <Tiny style={styles.seq}>Stop {stop.seq}</Tiny>
         </View>
+        {ourNumber ? (
+          <Mono style={styles.ourNumber} numberOfLines={1}>
+            {ourNumber}
+          </Mono>
+        ) : null}
         <Small numberOfLines={1} style={styles.rowText}>
           {receiver || 'Receiver not named'}
         </Small>
@@ -730,7 +803,7 @@ function ShortSheet({
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <View style={styles.sheet}>
-          <Body style={styles.sheetTitle}>Mark {stop.orderNo} short</Body>
+          <Body style={styles.sheetTitle}>Mark {mainNumber(stop)} short</Body>
           <Small style={styles.sheetText}>
             The order lists {plural(stop.pieces, 'piece')}. Enter how many you are actually taking,
             and why the rest are not here. Dispatch sees both on the proof.
@@ -902,7 +975,9 @@ const styles = StyleSheet.create({
   rowIconPart: { backgroundColor: color.warnSoft },
   rowBody: { flex: 1, gap: 2 },
   rowTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  orderNo: { fontFamily: font.mono, fontSize: 13.5, color: color.ink },
+  orderNo: { flexShrink: 1, fontFamily: font.mono, fontSize: 13.5, color: color.ink },
+  /** Our number under the customer's own one. */
+  ourNumber: { fontSize: 10, color: color.muted },
   seq: { color: color.muted },
   rowText: { color: color.body, fontSize: 12.5 },
   rowProgress: { color: color.muted },

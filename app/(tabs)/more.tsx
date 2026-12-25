@@ -9,7 +9,6 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Constants from 'expo-constants';
 
 import { Avatar } from '@/components/Avatar';
 import { Card } from '@/components/Card';
@@ -24,9 +23,12 @@ import { Body, Display, SectionLabel, Small, Tiny } from '@/components/Text';
 import * as buffer from '@/features/location/buffer';
 import * as tracking from '@/features/location/tracking';
 import * as podOutbox from '@/features/pod/outbox';
+import type { RefusedEntry } from '@/features/pod/outbox';
 import * as proofSync from '@/features/pod/sync';
+import { useNeedsAttention, useWaitingCount } from '@/features/pod/usePendingProof';
 import { pickProfilePhoto, takeProfilePhoto } from '@/features/profile/photo';
 import { useMe, useRemoveAvatar, useSetAvatar } from '@/features/tasks/queries';
+import { STATUS_LABELS } from '@/features/tasks/statusFlow';
 import { env } from '@/lib/env';
 
 import { callNumber, sendEmail } from '@/lib/navigate';
@@ -56,14 +58,14 @@ export default function MoreScreen() {
   const [queued, setQueued] = useState(0);
   const [flushing, setFlushing] = useState(false);
 
-  const [pendingProofs, setPendingProofs] = useState(0);
+  /** Steps and proofs still to send. */
+  const pendingProofs = useWaitingCount();
   const [flushingProofs, setFlushingProofs] = useState(false);
+  /** What the server would not take, kept on the phone until the driver decides. */
+  const refusedProofs = useNeedsAttention();
 
-  // Both queues read together, on the one timer below — they are observed the
-  // same way, for the same reason, and a second interval would buy nothing.
   const refreshQueue = useCallback(async () => {
     setQueued(await buffer.size());
-    setPendingProofs(await podOutbox.size());
   }, []);
 
   const flushProofs = useCallback(async () => {
@@ -72,9 +74,44 @@ export default function MoreScreen() {
       await proofSync.flush();
     } finally {
       setFlushingProofs(false);
-      await refreshQueue();
     }
-  }, [refreshQueue]);
+  }, []);
+
+  const openRefused = useCallback(
+    async (entry: RefusedEntry) => {
+      const { code, message } = entry.refused;
+      const choice = await showDialog({
+        title: refusedLabel(entry),
+        tone: 'warn',
+        message: `${message}\n\nCall dispatch if you are not sure what to do.`,
+        actions: [
+          // The images are gone, so there is nothing left to send.
+          ...(code === 'FILES_MISSING'
+            ? []
+            : [{ label: 'Try again', style: 'primary' as const, value: 'retry' }]),
+          { label: 'Delete from this phone', style: 'danger', value: 'delete' },
+          { label: 'Close', style: 'cancel' },
+        ],
+      });
+
+      if (choice === 'retry') {
+        await podOutbox.retryRefused(entry.id);
+        await flushProofs();
+      } else if (choice === 'delete') {
+        const sure = await showDialog({
+          title: podOutbox.isStep(entry) ? 'Delete this update?' : 'Delete this proof?',
+          tone: 'danger',
+          message: 'Dispatch has not received it, and it cannot be brought back.',
+          actions: [
+            { label: 'Delete', style: 'danger', value: 'delete' },
+            { label: 'Keep it', style: 'cancel' },
+          ],
+        });
+        if (sure === 'delete') await podOutbox.remove(entry.id);
+      }
+    },
+    [flushProofs],
+  );
 
   useEffect(() => {
     /*
@@ -114,28 +151,29 @@ export default function MoreScreen() {
      */
     const shiftLine = onShift ? 'This ends your shift and stops sharing your position. ' : '';
 
+    const unsent = pendingProofs + refusedProofs.length;
     const proofLine =
-      pendingProofs > 0
-        ? `You have ${pendingProofs} stop${pendingProofs === 1 ? '' : 's'} whose proof has not ` +
-          'reached dispatch yet. Signing out now will try once more and then delete it — get ' +
-          'back into signal first if you can. '
+      unsent > 0
+        ? `${unsent} update${unsent === 1 ? '' : 's'} on this phone ${unsent === 1 ? 'has' : 'have'} not ` +
+          'reached dispatch yet: arrivals, photos and signatures. Signing out now will try once ' +
+          'more and then delete them — get back into signal first if you can. '
         : '';
 
     void showDialog({
-      title: pendingProofs > 0 ? 'Sign out and lose unsent proof?' : 'Sign out?',
-      tone: pendingProofs > 0 ? 'danger' : 'warn',
+      title: unsent > 0 ? 'Sign out and lose unsent work?' : 'Sign out?',
+      tone: unsent > 0 ? 'danger' : 'warn',
       icon: 'log-out',
       message: `${proofLine}${shiftLine}You will need your email and password to get back in.`,
       actions: [
         {
-          label: pendingProofs > 0 ? 'Sign out anyway' : 'Sign out',
+          label: unsent > 0 ? 'Sign out anyway' : 'Sign out',
           style: 'danger',
           onPress: () => void signOut(),
         },
         { label: 'Cancel', style: 'cancel' },
       ],
     });
-  }, [onShift, pendingProofs, signOut]);
+  }, [onShift, pendingProofs, refusedProofs.length, signOut]);
 
   /**
    * Take one, choose one, or take the current one down.
@@ -282,10 +320,31 @@ export default function MoreScreen() {
           Only when something is stuck. Every other day these would be noise;
           when they appear they are the one thing on the screen that matters.
         */}
-        {queued > 0 || pendingProofs > 0 || (onShift && !isTracking) || (me && !driver) ? (
+        {queued > 0 ||
+        pendingProofs > 0 ||
+        refusedProofs.length > 0 ||
+        (onShift && !isTracking) ||
+        (me && !driver) ? (
           <>
             <SectionLabel style={styles.sectionLabel}>Needs attention</SectionLabel>
             <Card style={styles.card}>
+              {refusedProofs.map((entry, i) => (
+                <DetailRow
+                  key={entry.id}
+                  icon="alert-triangle"
+                  label={refusedLabel(entry)}
+                  value={refusedValue(entry)}
+                  sub={entry.refused.message.split('\n')[0]}
+                  onPress={() => void openRefused(entry)}
+                  last={
+                    i === refusedProofs.length - 1 &&
+                    queued === 0 &&
+                    pendingProofs === 0 &&
+                    !(onShift && !isTracking) &&
+                    !(me && !driver)
+                  }
+                />
+              ))}
               {me && !driver ? (
                 <DetailRow
                   icon="alert-triangle"
@@ -309,8 +368,8 @@ export default function MoreScreen() {
               {pendingProofs > 0 ? (
                 <DetailRow
                   icon="file-text"
-                  label="Proof waiting to send"
-                  value={`${pendingProofs} stop${pendingProofs === 1 ? '' : 's'}`}
+                  label="Waiting to send"
+                  value={`${pendingProofs} update${pendingProofs === 1 ? '' : 's'}`}
                   sub="Saved on this phone and sent automatically when you have signal. Tap to try now."
                   onPress={flushingProofs ? undefined : () => void flushProofs()}
                   accent
@@ -380,7 +439,7 @@ export default function MoreScreen() {
 
         <View style={styles.footer}>
           <Tiny style={styles.version}>
-            InnovoXpress Driver · version {Constants.expoConfig?.version ?? '1.0.0'}
+            InnovoXpress Driver · version {env.appVersion}
           </Tiny>
         </View>
       </View>
@@ -389,6 +448,22 @@ export default function MoreScreen() {
 }
 
 const WEBSITE = 'https://www.innovoxpress.com';
+
+function refusedLabel(entry: RefusedEntry): string {
+  if (podOutbox.isStep(entry)) return `"${STATUS_LABELS[entry.status]}" not accepted`;
+  if (podOutbox.isBatchPickup(entry)) return 'Pickup not accepted';
+  if (!podOutbox.isProof(entry)) return `Signed ${entry.label} not accepted`;
+  return `${entry.leg === 'PICKUP' ? 'Pickup' : 'Delivery'} proof not accepted`;
+}
+
+/** Which order, or how many: a batch keeps only the orders that were refused, often one. */
+function refusedValue(entry: RefusedEntry): string {
+  if (!podOutbox.isBatchPickup(entry) && !podOutbox.isStep(entry)) return entry.orderNo;
+  const n = entry.orders.length;
+  // A step knows the number of each order; a batch pickup does not.
+  if (podOutbox.isStep(entry) && n === 1) return entry.orders[0]!.orderNo;
+  return `${n} order${n === 1 ? '' : 's'}`;
+}
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bgCanvas },

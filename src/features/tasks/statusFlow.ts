@@ -132,6 +132,15 @@ const STATUS_ORDER: ConsignmentStatus[] = [
   'DELIVERED',
 ];
 
+/**
+ * The later of two statuses, for a step this phone has not sent yet. A status this
+ * version does not know is left alone: the server knows something the phone does not.
+ */
+export function furthest<S extends string>(actual: S, queued: ConsignmentStatus): S | ConsignmentStatus {
+  const at = STATUS_ORDER.indexOf(actual as ConsignmentStatus);
+  return at !== -1 && STATUS_ORDER.indexOf(queued) > at ? queued : actual;
+}
+
 /** 0…1, for the progress rail on a task card. */
 export function progressOf(status: ConsignmentStatus): number {
   const i = STATUS_ORDER.indexOf(status);

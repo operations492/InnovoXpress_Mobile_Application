@@ -109,6 +109,8 @@ export const demo = !supabaseUrl || !supabaseAnonKey || !apiUrl;
 
 export const env = {
   demo,
+  /** The store version, shown on the More tab. */
+  appVersion: Constants.expoConfig?.version ?? '0.0.0',
   /** Shown on the More tab. Meaningless in demo mode, hence the label. */
   apiUrl: apiUrl ?? 'demo — no server',
   supabaseUrl: supabaseUrl ?? '',

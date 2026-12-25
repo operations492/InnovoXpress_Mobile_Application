@@ -11,8 +11,9 @@ import {
 } from '@/components/maps';
 
 import { ApiError } from '@/api/client';
-import type { TaskDetail } from '@/api/types';
+import type { TapFix, TaskDetail } from '@/api/types';
 import { ActionTile, PrimaryButton } from '@/components/Button';
+import { isRetryable } from '@/features/pod/sync';
 import { usePendingProof } from '@/features/pod/usePendingProof';
 import { env } from '@/lib/env';
 import { Card } from '@/components/Card';
@@ -36,10 +37,16 @@ import {
   STATUS_LABELS,
   TASK_TYPE_LABELS,
 } from '@/features/tasks/statusFlow';
-import { useChangeStatus, useTask } from '@/features/tasks/queries';
-import { type ArrivalGate, useArrivalGate } from '@/features/tasks/arrival';
+import { useListedJob, type JobInBrief } from '@/features/tasks/listedJob';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
+import { useMe, useTakeStep, useTask } from '@/features/tasks/queries';
+import {
+  arrivalMessage,
+  type ArrivalGate,
+  dispatchActions,
+  useArrivalGate,
+} from '@/features/tasks/arrival';
 import { CallDispatchButton } from '@/components/DispatchContact';
-import type { DialogAction } from '@/components/Dialog';
 import { formatAddress, formatStamp, formatWindow } from '@/lib/format';
 import * as Location from 'expo-location';
 import { distanceMetres, pinOf } from '@/lib/geo';
@@ -60,8 +67,14 @@ export default function TaskInfoScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  const { data: task, isLoading, isError, error, refetch, isRefetching } = useTask(id);
-  const changeStatus = useChangeStatus(id ?? '');
+  const { data: task, isLoading, error, refetch, isRefetching } = useTask(id);
+  // Until the job itself has been read, and at a dock with no signal that can take all morning:
+  // what the jobs list and the route say about it.
+  const listed = useListedJob(id);
+  const job: JobInBrief | undefined = task ?? listed?.job;
+  const pinsRead = task !== undefined || Boolean(listed?.pinsRead);
+  const { data: me } = useMe();
+  const step = useTakeStep();
 
   /**
    * Tell the GPS buffer which job the driver has open, so fixes taken now are
@@ -78,29 +91,29 @@ export default function TaskInfoScreen() {
   // True while a finger is down on the map — see the ScrollView note below.
   const [mapHeld, setMapHeld] = useState(false);
 
-  const plan = useMemo(() => (task ? planFor(nextActionFor(task.status)) : null), [task]);
+  const status = job?.status;
+  const plan = useMemo(() => (status ? planFor(nextActionFor(status)) : null), [status]);
 
-  // Proof captured offline for this job, not yet uploaded. See usePendingProof.
-  const queuedProof = usePendingProof(task?.id);
+  // Delivered, with the proof still on the phone. After a pickup the job simply goes on.
+  const queuedProof = usePendingProof(job?.id, 'DELIVERY');
 
   /*
-   * Arrival is only allowed near the stop. The server enforces it; this shows
-   * the distance on the button and unlocks it as the driver pulls in. When it
-   * will not unlock — a big site, bad GPS, a stop with no pin — dispatch marks
+   * Arrival is only allowed near the stop. The server enforces it; this locks
+   * the button and unlocks it as the driver pulls in. When it will not unlock — a big site, bad GPS, a stop with no pin — dispatch marks
    * the arrival from the console.
    */
   const arriveTarget =
     plan?.kind === 'status' && (plan.target === 'AT_PICKUP' || plan.target === 'AT_DELIVERY')
       ? plan.target
       : null;
-  const arriveParty = arriveTarget === 'AT_PICKUP' ? task?.sender : task?.receiver;
-  const arrivePin = arriveTarget ? pinOf(arriveParty?.lat, arriveParty?.lng) : null;
+  const arriveParty = arriveTarget === 'AT_PICKUP' ? job?.sender : job?.receiver;
+  const arrivePin = pinsRead ? pinOf(arriveParty?.lat, arriveParty?.lng) : undefined;
   const arrival = useArrivalGate(arriveTarget !== null, arrivePin);
   const [checkingArrival, setCheckingArrival] = useState(false);
   const stopName = arriveTarget === 'AT_PICKUP' ? 'pickup' : 'delivery address';
 
   const advance = useCallback(async () => {
-    if (!task || !plan) return;
+    if (!job || !plan) return;
 
     if (plan.kind === 'none') {
       router.back();
@@ -108,15 +121,18 @@ export default function TaskInfoScreen() {
     }
 
     if (plan.kind === 'proof') {
-      router.push(`/task/${task.id}/complete?leg=${plan.leg}`);
+      router.push(`/task/${job.id}/complete?leg=${plan.leg}`);
       return;
     }
 
-    if (!plan.target) return;
+    if (!plan.target || step.isPending) return;
 
+    let fix: TapFix | undefined;
     if (arriveTarget) {
       setCheckingArrival(true);
-      const verdict = await arrival.confirm().finally(() => setCheckingArrival(false));
+      const checked = await arrival.confirm().finally(() => setCheckingArrival(false));
+      const { verdict } = checked;
+      fix = checked.fix;
       if (verdict.state !== 'near' && verdict.state !== 'off') {
         void showDialog({
           title: verdict.state === 'locating' ? 'Location not found' : 'Not at the stop yet',
@@ -129,8 +145,12 @@ export default function TaskInfoScreen() {
       }
     }
 
-    changeStatus.mutate(
-      { status: plan.target },
+    step.mutate(
+      {
+        status: plan.target,
+        orders: [{ consignmentId: job.id, orderNo: mainNumber(job) }],
+        fix,
+      },
       {
         onError: (e) => {
           const conflict = e instanceof ApiError && e.isConflict;
@@ -149,9 +169,9 @@ export default function TaskInfoScreen() {
         },
       },
     );
-  }, [task, plan, router, changeStatus, arriveTarget, arrival, stopName]);
+  }, [job, plan, router, step, arriveTarget, arrival, stopName]);
 
-  if (isLoading) {
+  if (isLoading && !job) {
     return (
       <Shell insetTop={insets.top}>
         <LoadingState label="Opening job…" />
@@ -159,7 +179,8 @@ export default function TaskInfoScreen() {
     );
   }
 
-  if (isError || !task) {
+  // A failed refresh leaves the job on screen. A refusal does not: the job is no longer theirs.
+  if (!job || !isRetryable(error)) {
     return (
       <Shell insetTop={insets.top}>
         <ErrorState error={error} onRetry={() => void refetch()} />
@@ -167,11 +188,13 @@ export default function TaskInfoScreen() {
     );
   }
 
-  const pickupDone = isPickupDone(task.status);
-  const delivered = isDelivered(task.status);
-  const position = journeyPosition(task.status);
-  const leg = activeLeg(task.status);
-  const focus = leg === 'PICKUP' ? task.sender : task.receiver;
+  const pickupDone = isPickupDone(job.status);
+  const delivered = isDelivered(job.status);
+  const position = journeyPosition(job.status);
+  const leg = activeLeg(job.status);
+  const focus = leg === 'PICKUP' ? job.sender : job.receiver;
+  const orderNumber = mainNumber(job);
+  const ourNumber = secondNumber(job);
 
   return (
     <View style={styles.screen}>
@@ -202,7 +225,7 @@ export default function TaskInfoScreen() {
           onTouchEnd={() => setMapHeld(false)}
           onTouchCancel={() => setMapHeld(false)}
         >
-          <TaskMap task={task} />
+          <TaskMap job={job} pinsRead={pinsRead} />
         </View>
 
         {/*
@@ -258,16 +281,19 @@ export default function TaskInfoScreen() {
             />
           ) : null}
           {/*
-            Dispatch too, for the same reason as Call above.
+            Dispatch too, for the same reason as Call above: the order's own chat,
+            which everyone at dispatch can read and answer.
 
-            A placeholder for the real thing: this opens the phone's SMS app,
-            which is a conversation nobody else on the order can see and which
-            lives on one handset. The intent is an in-app thread per consignment,
-            so dispatch and the driver are talking in the order's own history
-            rather than in a text message. Until that exists, a text to the right
-            number beats a text to the wrong one.
+            Until it is switched on, a text message to the dispatch number.
           */}
-          {env.dispatchPhone ? (
+          {me?.orderChat ? (
+            <ActionTile
+              label="Chat"
+              icon="message-square"
+              badge={job.chatUnread}
+              onPress={() => router.push(`/task/${job.id}/chat`)}
+            />
+          ) : env.dispatchPhone ? (
             <ActionTile
               label="Text"
               icon="message-square"
@@ -285,7 +311,13 @@ export default function TaskInfoScreen() {
             <ActionTile
               label="Email"
               icon="mail"
-              onPress={() => sendEmail(env.dispatchEmail, `InnovoXpress ${task.orderNo}`)}
+              onPress={() =>
+                // Both numbers: two companies can use the same one, ours is unique.
+                sendEmail(
+                  env.dispatchEmail,
+                  `InnovoXpress ${orderNumber}${ourNumber ? ` / ${ourNumber}` : ''}`,
+                )
+              }
             />
           ) : null}
         </View>
@@ -295,7 +327,7 @@ export default function TaskInfoScreen() {
           interpreted. A missing number is a data problem for dispatch to fix,
           not a fault the driver should be left guessing at.
         */}
-        {!focus.phone ? (
+        {task && !focus.phone ? (
           <Tiny style={styles.quickMissing}>
             This order has no phone number for {focus.name}. Message dispatch in Chat if you need to
             reach them.
@@ -308,8 +340,8 @@ export default function TaskInfoScreen() {
           address cards to find that out is back to reading a status chip.
         */}
         <JourneyStepper
-          status={task.status}
-          timeline={task.timeline}
+          status={job.status}
+          timeline={job.timeline}
           plan={plan}
           /*
            * Queued proof disables the stepper's own action too.
@@ -319,25 +351,25 @@ export default function TaskInfoScreen() {
            * entrance and not the other is how a driver ends up re-photographing
            * a stop they have already finished.
            */
-          busy={changeStatus.isPending || checkingArrival || Boolean(queuedProof)}
+          busy={step.isPending || checkingArrival || queuedProof}
           onAdvance={() => void advance()}
-          onViewProof={(podLeg) => router.push(`/task/${task.id}/complete?leg=${podLeg}&view=1`)}
+          onViewProof={(podLeg) => router.push(`/task/${job.id}/complete?leg=${podLeg}&view=1`)}
         />
 
         <View style={styles.section}>
           <LegCard
             kind="pickup"
-            name={task.sender.name}
-            address={formatAddress(task.sender)}
-            sub={task.client ? `${task.client.name} · ${task.sender.city}` : task.sender.city}
-            instructions={task.sender.instructions}
-            phone={task.sender.phone}
-            email={task.sender.email}
+            name={job.sender.name}
+            address={formatAddress(job.sender)}
+            sub={job.client ? `${job.client.name} · ${job.sender.city}` : job.sender.city}
+            instructions={job.sender.instructions}
+            phone={job.sender.phone}
+            email={job.sender.email}
             destination={{
-              lat: task.sender.lat,
-              lng: task.sender.lng,
-              address: formatAddress(task.sender),
-              label: task.sender.name,
+              lat: job.sender.lat,
+              lng: job.sender.lng,
+              address: formatAddress(job.sender),
+              label: job.sender.name,
             }}
             done={pickupDone}
             doneLabel="Picked up"
@@ -346,17 +378,17 @@ export default function TaskInfoScreen() {
 
           <LegCard
             kind="delivery"
-            name={task.receiver.name}
-            address={formatAddress(task.receiver)}
-            sub={task.receiver.city}
-            instructions={task.receiver.notes}
-            phone={task.receiver.phone}
-            email={task.receiver.email}
+            name={job.receiver.name}
+            address={formatAddress(job.receiver)}
+            sub={job.receiver.city}
+            instructions={job.receiver.notes}
+            phone={job.receiver.phone}
+            email={job.receiver.email}
             destination={{
-              lat: task.receiver.lat,
-              lng: task.receiver.lng,
-              address: formatAddress(task.receiver),
-              label: task.receiver.name,
+              lat: job.receiver.lat,
+              lng: job.receiver.lng,
+              address: formatAddress(job.receiver),
+              label: job.receiver.name,
             }}
             done={delivered}
             doneLabel="Delivered"
@@ -364,109 +396,29 @@ export default function TaskInfoScreen() {
         </View>
 
         <SectionLabel style={styles.sectionLabel}>Job details</SectionLabel>
-
-        <Card style={styles.detailCard}>
-          {/*
-            Two rows, not one span. The detail endpoint carries all four bounds,
-            and "collect between 9 and 11" is a different instruction from "be
-            done by 17:00" — collapsing them into one line was the best the old
-            two-column model could do, not what a driver wants to read.
-          */}
-          <DetailRow
-            icon="package"
-            label="Pickup window"
-            value={formatWindow(task.pickupAfter, task.pickupBefore)}
-            mono
-          />
-          <DetailRow
-            icon="clock"
-            label="Delivery window"
-            value={formatWindow(task.deliverAfter, task.deliverBefore)}
-            mono
-          />
-
-          <DetailRow icon="package" accent>
-            <View style={styles.chips}>
-              <Chip label={STATUS_LABELS[task.status]} accent={colorForStatus(task.status)} dot />
-              <Chip label={TASK_TYPE_LABELS[task.taskType]} tone="neutral" />
-              {task.priority !== 'NORMAL' ? (
-                <Chip
-                  label={`${task.priority} priority`}
-                  tone={task.priority === 'HIGH' ? 'danger' : 'neutral'}
-                />
-              ) : null}
-            </View>
-          </DetailRow>
-
-          {/*
-            The count leads, because it is the number the driver is held to at
-            both stops — the POD screen will not close a leg until their own
-            count matches it. Weight is context; the quantity is the obligation.
-          */}
-          <DetailRow
-            icon="box"
-            label="Items to hand over"
-            value={`${task.totals.totalQty} item${task.totals.totalQty === 1 ? '' : 's'}${
-              task.totals.totalWeightKg > 0 ? ` · ${task.totals.totalWeightKg} kg` : ''
-            }`}
-            sub="Tap to view the package list"
-            onPress={() => router.push(`/task/${task.id}/items`)}
-          />
-
-          {task.client?.name ? (
-            <DetailRow icon="briefcase" label="Client" value={task.client.name} />
-          ) : null}
-
-          <DetailRow icon="link" label="Order number" value={task.orderNo} mono />
-
-          {task.clientReference ? (
-            <DetailRow icon="hash" label="Client reference" value={task.clientReference} mono />
-          ) : null}
-
-          {task.generalNote ? (
+        {task ? (
+          <JobDetails task={task} sending={queuedProof} />
+        ) : (
+          <Card style={styles.detailCard}>
             <DetailRow
-              icon="file-text"
-              label="Instructions for this job"
-              value={task.generalNote}
+              icon="link"
+              label="Order number"
+              value={orderNumber}
+              sub={ourNumber ? `Our number: ${ourNumber}` : undefined}
+              mono
+            />
+            <DetailRow
+              icon={isLoading ? 'clock' : 'wifi-off'}
+              label="Not on this phone yet"
+              value={
+                isLoading
+                  ? 'Reading the rest of this job…'
+                  : 'The times, the package list and the history. They are read when there is signal.'
+              }
               last
             />
-          ) : (
-            <DetailRow icon="user" label="Assigned to" value={task.driver?.name ?? '—'} last />
-          )}
-        </Card>
-
-        {/*
-          There was a "Proof captured" card here, listing each leg's proof with a
-          link to view it. The stepper now shows both, stamped and in position,
-          well above this point — and two tap targets for one thing on one screen
-          is how a driver ends up unsure which of them is the real record.
-        */}
-
-        <SectionLabel style={styles.sectionLabel}>History</SectionLabel>
-        <Card style={styles.detailCard}>
-          {task.timeline.slice(0, 6).map((e, i, arr) => (
-            <View key={e.id} style={[styles.event, i === arr.length - 1 ? styles.eventLast : null]}>
-              <View style={[styles.eventDot, { backgroundColor: colorForStatus(e.toStatus) }]} />
-              <View style={styles.eventText}>
-                <Body style={styles.eventTitle}>{e.toStatusLabel}</Body>
-                {e.note ? <Small style={styles.eventNote}>{e.note}</Small> : null}
-                <Tiny style={styles.eventMeta}>
-                  {formatStamp(e.recordedAt)}
-                  {e.driver?.name
-                    ? ` · ${e.driver.name}`
-                    : e.actorEmail
-                      ? ` · ${e.actorEmail}`
-                      : ''}
-                </Tiny>
-              </View>
-            </View>
-          ))}
-          {task.timeline.length === 0 ? (
-            <View style={styles.event}>
-              <Small>Nothing has happened on this job yet.</Small>
-            </View>
-          ) : null}
-        </Card>
+          </Card>
+        )}
       </ScrollView>
 
       {/* Floating controls, over the map — the mockup's `.float` buttons. */}
@@ -514,13 +466,13 @@ export default function TaskInfoScreen() {
               <View style={styles.queuedNotice}>
                 <Icon name="upload-cloud" size={15} color={color.warn} />
                 <Tiny style={styles.queuedText}>
-                  {queuedProof.leg === 'PICKUP' ? 'Pickup' : 'Delivery'} proof is saved on this
-                  phone and will send as soon as you have signal. Nothing else to do here.
+                  Delivery proof is saved on this phone and will send as soon as you have signal.
+                  Nothing else to do here.
                 </Tiny>
               </View>
             ) : (
               <>
-                <ArrivalHint gate={arrival.gate} stopName={stopName} />
+                <ArrivalHint gate={arrival.gate} stopName={stopName} reading={isLoading} />
                 <PrimaryButton
                   label={plan.kind === 'none' ? 'Back to my tasks' : plan.label}
                   icon={
@@ -530,8 +482,8 @@ export default function TaskInfoScreen() {
                         ? 'check'
                         : 'arrow-right'
                   }
-                  loading={changeStatus.isPending || checkingArrival}
-                  disabled={arrival.gate.state === 'far' || arrival.gate.state === 'no-pin'}
+                  loading={step.isPending || checkingArrival}
+                  disabled={['far', 'no-pin', 'pin-unread'].includes(arrival.gate.state)}
                   onPress={() => void advance()}
                 />
               </>
@@ -543,41 +495,124 @@ export default function TaskInfoScreen() {
   );
 }
 
-/** Why the Arrive button is locked, or that it is about to unlock. */
-function arrivalMessage(gate: ArrivalGate, stopName: string): string {
-  switch (gate.state) {
-    case 'far':
-      return (
-        `You are not at the ${stopName} yet. You can mark arrival once you get there. ` +
-        'If you are already there and it will not let you, call dispatch to mark it.'
-      );
-    case 'no-pin':
-      return (
-        `This ${stopName} has no map pin, so your arrival cannot be checked. ` +
-        'Call dispatch to mark it.'
-      );
-    case 'locating':
-      return (
-        'Your location could not be found. Make sure location is on and try again, ' +
-        'or call dispatch to mark it.'
-      );
-    default:
-      return '';
-  }
-}
+/** What only the job itself says: the times, the parcels, the instructions and the history. */
+function JobDetails({ task, sending }: { task: TaskDetail; sending: boolean }) {
+  const router = useRouter();
+  const orderNumber = mainNumber(task);
+  const ourNumber = secondNumber(task);
 
-/** "Call dispatch" first when a number is set, always with a way out. */
-function dispatchActions(): DialogAction[] {
-  const close: DialogAction = { label: 'OK', style: 'cancel' };
-  if (!env.dispatchPhone) return [close];
-  return [
-    {
-      label: 'Call dispatch',
-      style: 'primary',
-      onPress: () => callNumber(env.dispatchPhone, 'dispatch'),
-    },
-    close,
-  ];
+  return (
+    <>
+      <Card style={styles.detailCard}>
+        {/*
+          Two rows, not one span. The detail endpoint carries all four bounds,
+          and "collect between 9 and 11" is a different instruction from "be
+          done by 17:00" — collapsing them into one line was the best the old
+          two-column model could do, not what a driver wants to read.
+        */}
+        <DetailRow
+          icon="package"
+          label="Pickup window"
+          value={formatWindow(task.pickupAfter, task.pickupBefore)}
+          mono
+        />
+        <DetailRow
+          icon="clock"
+          label="Delivery window"
+          value={formatWindow(task.deliverAfter, task.deliverBefore)}
+          mono
+        />
+
+        <DetailRow icon="package" accent>
+          <View style={styles.chips}>
+            <Chip
+              label={sending ? 'Sending' : STATUS_LABELS[task.status]}
+              accent={sending ? color.warn : colorForStatus(task.status)}
+              dot
+            />
+            <Chip label={TASK_TYPE_LABELS[task.taskType]} tone="neutral" />
+            {task.priority !== 'NORMAL' ? (
+              <Chip
+                label={`${task.priority} priority`}
+                tone={task.priority === 'HIGH' ? 'danger' : 'neutral'}
+              />
+            ) : null}
+          </View>
+        </DetailRow>
+
+        {/*
+          The count leads, because it is the number the driver is held to at
+          both stops — the POD screen will not close a leg until their own
+          count matches it. Weight is context; the quantity is the obligation.
+        */}
+        <DetailRow
+          icon="box"
+          label="Items to hand over"
+          value={`${task.totals.totalQty} item${task.totals.totalQty === 1 ? '' : 's'}${
+            task.totals.totalWeightKg > 0 ? ` · ${task.totals.totalWeightKg} kg` : ''
+          }`}
+          sub="Tap to view the package list"
+          onPress={() => router.push(`/task/${task.id}/items`)}
+        />
+
+        {task.client?.name ? (
+          <DetailRow icon="briefcase" label="Client" value={task.client.name} />
+        ) : null}
+
+        <DetailRow
+          icon="link"
+          label="Order number"
+          value={orderNumber}
+          sub={ourNumber ? `Our number: ${ourNumber}` : undefined}
+          mono
+        />
+
+        {task.generalNote ? (
+          <DetailRow
+            icon="file-text"
+            label="Instructions for this job"
+            value={task.generalNote}
+            last
+          />
+        ) : (
+          <DetailRow icon="user" label="Assigned to" value={task.driver?.name ?? '—'} last />
+        )}
+      </Card>
+
+      {/*
+        There was a "Proof captured" card here, listing each leg's proof with a
+        link to view it. The stepper now shows both, stamped and in position,
+        well above this point — and two tap targets for one thing on one screen
+        is how a driver ends up unsure which of them is the real record.
+      */}
+
+      <SectionLabel style={styles.sectionLabel}>History</SectionLabel>
+      <Card style={styles.detailCard}>
+        {task.timeline.slice(0, 6).map((e, i, arr) => (
+          <View key={e.id} style={[styles.event, i === arr.length - 1 ? styles.eventLast : null]}>
+            <View style={[styles.eventDot, { backgroundColor: colorForStatus(e.toStatus) }]} />
+            <View style={styles.eventText}>
+              <Body style={styles.eventTitle}>{e.toStatusLabel}</Body>
+              {e.note ? <Small style={styles.eventNote}>{e.note}</Small> : null}
+              <Tiny style={styles.eventMeta}>
+                {formatStamp(e.recordedAt)}
+                {e.driver?.name
+                  ? ` · ${e.driver.name}`
+                  : e.actorEmail
+                    ? ` · ${e.actorEmail}`
+                    : ''}
+              </Tiny>
+            </View>
+          </View>
+        ))}
+        {task.timeline.length === 0 ? (
+          <View style={styles.event}>
+            <Small>Nothing has happened on this job yet.</Small>
+          </View>
+        ) : null}
+      </Card>
+    </>
+  );
 }
 
 /**
@@ -586,7 +621,16 @@ function dispatchActions(): DialogAction[] {
  * Said before the tap, not after: a locked button with no reason reads as a
  * broken app. When it is locked, dispatch is one tap away.
  */
-function ArrivalHint({ gate, stopName }: { gate: ArrivalGate; stopName: string }) {
+function ArrivalHint({
+  gate,
+  stopName,
+  reading,
+}: {
+  gate: ArrivalGate;
+  stopName: string;
+  /** The job is being read, and with it the pin. */
+  reading: boolean;
+}) {
   if (gate.state === 'off') return null;
 
   if (gate.state === 'near') {
@@ -600,7 +644,7 @@ function ArrivalHint({ gate, stopName }: { gate: ArrivalGate; stopName: string }
     );
   }
 
-  if (gate.state === 'locating') {
+  if (gate.state === 'locating' || (gate.state === 'pin-unread' && reading)) {
     return (
       <View style={styles.arrivalRow}>
         <Icon name="crosshair" size={14} color={color.muted} />
@@ -616,7 +660,9 @@ function ArrivalHint({ gate, stopName }: { gate: ArrivalGate; stopName: string }
         <Tiny style={[styles.arrivalText, { color: color.warn }]}>
           {gate.state === 'far'
             ? `Not at the ${stopName} yet. This unlocks when you arrive.`
-            : `No map pin for this ${stopName}. Dispatch must mark your arrival.`}
+            : gate.state === 'pin-unread'
+              ? `The map pin of this ${stopName} is not on this phone yet. This unlocks once there is signal.`
+              : `No map pin for this ${stopName}. Dispatch must mark your arrival.`}
         </Tiny>
       </View>
       <CallDispatchButton compact />
@@ -650,11 +696,11 @@ const FRAME_WITH_ME_MAX_M = 150_000;
  * an order is created, but older rows and seeded data may not have them, and a
  * map centred on null island is worse than no map at all.
  */
-function TaskMap({ task }: { task: TaskDetail }) {
+function TaskMap({ job, pinsRead }: { job: JobInBrief; pinsRead: boolean }) {
   const ref = useRef<MapViewHandle>(null);
 
-  const toPickup = HEADING_TO_PICKUP.has(task.status);
-  const party = toPickup ? task.sender : task.receiver;
+  const toPickup = HEADING_TO_PICKUP.has(job.status);
+  const party = toPickup ? job.sender : job.receiver;
 
   // Memoised because `region` below depends on it: a fresh object literal on
   // every render would make that useMemo recompute every time.
@@ -715,7 +761,10 @@ function TaskMap({ task }: { task: TaskDetail }) {
       <View style={styles.mapFallback}>
         <Icon name="map-pin" size={22} color={color.faint} />
         <Small style={styles.mapFallbackText}>
-          The {stopLabel} has no map pin. Navigate still works — it uses the address.
+          {pinsRead
+            ? `The ${stopLabel} has no map pin.`
+            : `The map pin of the ${stopLabel} is not on this phone yet.`}{' '}
+          Navigate still works — it uses the address.
         </Small>
       </View>
     );
@@ -747,7 +796,7 @@ function TaskMap({ task }: { task: TaskDetail }) {
 
       <View style={styles.mapLabel}>
         <Tiny style={styles.mapLabelText}>
-          {task.status === 'DELIVERED'
+          {job.status === 'DELIVERED'
             ? `Delivered · ${party.city}`
             : `Heading to ${stopLabel} · ${party.city}`}
         </Tiny>

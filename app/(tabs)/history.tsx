@@ -14,6 +14,7 @@ import type { DriverTask } from '@/api/types';
 import { Icon } from '@/components/Icon';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Display, Mono, SectionLabel, Small, Tiny } from '@/components/Text';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
 import { useMyHistory } from '@/features/tasks/queries';
 import { dayKey, formatClock, formatDayLabel, formatDuration } from '@/lib/format';
 import { topBar } from '@/theme/bars';
@@ -210,11 +211,13 @@ function HistoryRow({ task, onPress }: { task: DriverTask; onPress: () => void }
   const done = finishedAt(task);
   const transit = transitOf(task);
   const items = task.items.reduce((sum, i) => sum + i.qty, 0);
+  const orderNumber = mainNumber(task);
+  const ourNumber = secondNumber(task);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${task.orderNo}, delivered ${formatClock(done)}, ${task.receiverName}`}
+      accessibilityLabel={`${orderNumber}, delivered ${formatClock(done)}, ${task.receiverName}`}
       onPress={onPress}
       style={({ pressed }) => [styles.row, pressed ? styles.rowPressed : null]}
     >
@@ -241,7 +244,7 @@ function HistoryRow({ task, onPress }: { task: DriverTask; onPress: () => void }
 
         <View style={styles.facts}>
           <Mono style={styles.order} numberOfLines={1}>
-            {task.orderNo}
+            {orderNumber}
           </Mono>
           {task.client?.name ? <Tiny style={styles.fact}>· {task.client.name}</Tiny> : null}
           <Tiny style={styles.fact}>
@@ -254,6 +257,11 @@ function HistoryRow({ task, onPress }: { task: DriverTask; onPress: () => void }
           */}
           {transit ? <Tiny style={styles.transit}>· {transit} in transit</Tiny> : null}
         </View>
+        {ourNumber ? (
+          <Mono style={styles.ourNumber} numberOfLines={1}>
+            {ourNumber}
+          </Mono>
+        ) : null}
       </View>
 
       <Icon name="chevron-right" size={16} color={color.faint} />
@@ -320,6 +328,8 @@ const styles = StyleSheet.create({
     marginTop: 3,
   },
   order: { fontFamily: font.mono, fontSize: 11, color: color.muted },
+  /** Our number under the customer's own one. */
+  ourNumber: { fontSize: 10, color: color.muted },
   fact: { fontSize: 11, color: color.faint },
   transit: { fontSize: 11, color: color.successText, fontFamily: font.medium },
 });

@@ -17,21 +17,28 @@ import {
   Vibration,
   View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 
 import type { DriverRouteStop, ScanMethod } from '@/api/types';
 import { PrimaryButton, SecondaryButton } from '@/components/Button';
-import { showDialog } from '@/components/Dialog';
+import { showDialog, type DialogOptions } from '@/components/Dialog';
 import { Icon } from '@/components/Icon';
 import { ScreenHeader } from '@/components/ScreenHeader';
 import { ErrorState, LoadingState, messageFor } from '@/components/States';
 import { Body, Mono, Small, Tiny } from '@/components/Text';
-import { freshFix } from '@/features/location/tracking';
-import { useMyRoute, useStatusBulk } from '@/features/route/queries';
-import { DELIVERABLE } from '@/features/route/routeRun';
-import { findScanTargets, matchScan, normaliseScan, type ScanKeys } from '@/features/route/scanMatch';
+import { usePendingProofIds } from '@/features/pod/usePendingProof';
+import { useMyRoute } from '@/features/route/queries';
+import { DELIVERABLE, receiverPin, routeOfOrder, routeTitle } from '@/features/route/routeRun';
+import {
+  findScanTargetsOnRoutes,
+  normaliseScan,
+  type RouteScanTarget,
+} from '@/features/route/scanMatch';
+import { checkArrival, showNotArrived, useArrivalRadius } from '@/features/tasks/arrival';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
+import { useTakeStep } from '@/features/tasks/queries';
 import { color, font, radius } from '@/theme/tokens';
 
 /**
@@ -44,7 +51,8 @@ import { color, font, radius } from '@/theme/tokens';
  *
  * The route is a plan, not a gate. A parcel that belongs to another stop still
  * out for delivery is offered for delivery here instead — the driver is the one
- * standing at the door and knows where they are.
+ * standing at the door and knows where they are. A parcel of another route is
+ * delivered from its own stop, one tap away.
  */
 
 /** Same code again within this window is the camera seeing it twice, not a second scan. */
@@ -65,17 +73,13 @@ const SCANNER: ComponentProps<typeof CameraView>['barcodeScannerSettings'] = {
 
 type Feedback = { tone: 'danger' | 'info'; title: string; text: string } | null;
 
-function keysOf(stop: DriverRouteStop): ScanKeys {
-  return {
-    orderNo: stop.orderNo,
-    pieces: stop.pieces,
-    clientReference: stop.clientReference,
-    itemCodes: stop.itemCodes,
-  };
+function isDeliverable(stop: DriverRouteStop): boolean {
+  return DELIVERABLE.includes(stop.status);
 }
 
-function isDeliverable(stop: DriverRouteStop): boolean {
-  return (DELIVERABLE as readonly string[]).includes(stop.status);
+/** Company and receiver, because the number alone can be on two parcels. */
+function choiceLabel(stop: DriverRouteStop): string {
+  return [mainNumber(stop), stop.clientName, stop.receiverName].filter(Boolean).join(' · ');
 }
 
 export default function DeliverScanScreen() {
@@ -83,8 +87,20 @@ export default function DeliverScanScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  const { data: route, isLoading, isError, error, refetch } = useMyRoute();
-  const statusBulk = useStatusBulk();
+  /*
+   * The link carries the order only, so its route is looked up once and then kept.
+   * Dispatch can plan the order again while the driver stands here, and the screen
+   * must not become a stop of another route under their hands.
+   */
+  const [routeId, setRouteId] = useState<string>();
+  const { route, routes, isLoading, isError, error, refetch } = useMyRoute(routeId);
+  const foundId = routeId ?? routeOfOrder(routes, id)?.id;
+  if (foundId !== routeId) setRouteId(foundId);
+
+  const { mutateAsync: takeStep } = useTakeStep();
+  const radiusM = useArrivalRadius();
+  // Delivered, with the proof still on the phone: no parcel can be for one of these any more.
+  const queuedIds = usePendingProofIds();
   const [permission, requestPermission] = useCameraPermissions();
 
   const [typed, setTyped] = useState('');
@@ -96,6 +112,16 @@ export default function DeliverScanScreen() {
   // state update has re-rendered anything.
   const busyRef = useRef(false);
   const pausedRef = useRef(false);
+  /** False once the driver has left. Back is not blocked, and a position can take ten seconds. */
+  const onScreen = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      onScreen.current = true;
+      return () => {
+        onScreen.current = false;
+      };
+    }, []),
+  );
   /*
    * When each code was last read, sliding, as on the load scan: a label held in
    * front of the lens keeps refreshing its own time and so fires once, and two
@@ -105,12 +131,6 @@ export default function DeliverScanScreen() {
 
   const stop = useMemo(
     () => route?.stops.find((s) => s.consignmentId === id) ?? null,
-    [route, id],
-  );
-
-  /** Other stops a parcel could be delivered from right now. */
-  const deliverable = useMemo(
-    () => (route?.stops ?? []).filter((s) => s.consignmentId !== id && isDeliverable(s)),
     [route, id],
   );
 
@@ -133,34 +153,23 @@ export default function DeliverScanScreen() {
   /**
    * Make sure the stop is AT_DELIVERY before the proof screen opens — proof of
    * delivery is only accepted from there. Returns false when it could not be
-   * moved, after telling the driver why — awaited, so the screen stays busy and
+   * marked, after telling the driver why — awaited, so the screen stays busy and
    * the scanner off until the driver has dismissed it.
    */
   const markArrived = useCallback(
     async (target: DriverRouteStop): Promise<boolean> => {
       try {
-        // The server geofences arrival on the last fix it received; send one from here first, as the job screen does.
-        await freshFix();
-        const result = await statusBulk.mutateAsync({
-          ids: [target.consignmentId],
+        const { fix, near, away } = await checkArrival([target], receiverPin, radiusM);
+        if (near.length === 0) {
+          await showNotArrived(away, 'delivery address', 1);
+          return false;
+        }
+        await takeStep({
           status: 'AT_DELIVERY',
+          orders: [{ consignmentId: target.consignmentId, orderNo: mainNumber(target) }],
+          fix,
         });
-        const failure =
-          result?.failed?.find((f) => f.id === target.consignmentId) ?? result?.failed?.[0];
-        if (!failure) return true;
-
-        // Usually the cached route was simply behind: "Arrived" was already
-        // tapped elsewhere. Re-read before calling it a failure.
-        const fresh = await refetch();
-        const now = fresh.data?.stops.find((s) => s.consignmentId === target.consignmentId);
-        if (now?.status === 'AT_DELIVERY') return true;
-
-        await showDialog({
-          title: 'Could not mark you as arrived',
-          tone: 'danger',
-          message: failure.message,
-        });
-        return false;
+        return true;
       } catch (e) {
         await showDialog({
           title: 'Could not mark you as arrived',
@@ -170,7 +179,7 @@ export default function DeliverScanScreen() {
         return false;
       }
     },
-    [statusBulk, refetch],
+    [takeStep, radiusM],
   );
 
   /** The parcel belongs to `target`: arrive if needed, then open its delivery proof. */
@@ -184,7 +193,7 @@ export default function DeliverScanScreen() {
       try {
         if (target.status === 'EN_ROUTE_TO_DELIVERY') {
           const arrived = await markArrived(target);
-          if (!arrived) return;
+          if (!arrived || !onScreen.current) return;
         }
 
         Vibration.vibrate(OK_BUZZ);
@@ -202,70 +211,137 @@ export default function DeliverScanScreen() {
     [markArrived, router],
   );
 
+  /** Ask with the scanner off. Null when the driver backs out. */
+  const ask = useCallback(
+    async (code: string, options: DialogOptions) => {
+      Vibration.vibrate(WARN_BUZZ);
+      pause(true);
+      try {
+        return await showDialog(options);
+      } finally {
+        pause(false);
+        // Without this a "No" cannot stick while the parcel is still in view.
+        seenRef.current.set(normaliseScan(code), Date.now());
+      }
+    },
+    [pause],
+  );
+
+  const refuse = useCallback((title: string, text: string) => {
+    Vibration.vibrate(ERROR_BUZZ);
+    setFeedback({ tone: 'danger', title, text });
+  }, []);
+
   const handleCode = useCallback(
     async (raw: string, method: ScanMethod) => {
-      if (!stop || busyRef.current || pausedRef.current) return;
+      if (!route || !stop || busyRef.current || pausedRef.current) return;
 
       const code = raw.trim();
       if (!normaliseScan(code)) return;
 
-      if (matchScan(code, keysOf(stop))) {
+      const found = findScanTargetsOnRoutes(code, routes, route.id);
+      const mine = found.find((t) => t.stop.consignmentId === stop.consignmentId);
+      const others = found.filter(
+        (t) =>
+          t !== mine &&
+          t.stop.status !== 'DELIVERED' &&
+          !queuedIds.has(t.stop.consignmentId) &&
+          // An item Reference is on many orders. It counts on this route for a stop out for
+          // delivery, and on another one for an order that is on the van.
+          (t.via !== 'ITEM_REF' ||
+            isDeliverable(t.stop) ||
+            (t.route.id !== route.id && t.stop.status === 'PICKED_UP')),
+      );
+
+      /*
+       * Two companies can use the same number, so the code alone cannot say whose
+       * parcel this is. A shared item Reference is no such doubt: the driver is at
+       * this door, and asking there would put a question on every delivery.
+       */
+      const sameNumber = others.filter((t) => t.via !== 'ITEM_REF');
+      if (mine && sameNumber.length === 0) {
         await openProof(stop, code, method);
         return;
       }
 
-      // One stop per order, however many of its codes the scan happened to hit.
-      const others = new Map<string, DriverRouteStop>();
-      for (const t of findScanTargets(code, deliverable)) {
-        others.set(t.stop.consignmentId, t.stop);
+      const choices = mine ? [mine, ...sameNumber] : others;
+      if (choices.length === 0) {
+        refuse(
+          'Not on your route',
+          `${code} does not belong to ${mainNumber(stop)} or any stop still out for delivery.`,
+        );
+        return;
+      }
+      if (choices.length > 1 && sameNumber.length === 0) {
+        refuse(
+          'Matches more than one stop',
+          `${code} fits several orders. Scan the parcel's own label instead.`,
+        );
+        return;
       }
 
-      const [other] = [...others.values()];
-      if (others.size === 1 && other) {
-        Vibration.vibrate(WARN_BUZZ);
-        pause(true);
-        try {
-          await showDialog({
-            title: 'Parcel for another stop',
-            tone: 'warn',
-            icon: 'shuffle',
-            message: `This parcel is stop ${other.seq} (${other.orderNo}). Deliver it here instead?`,
-            actions: [
-              {
-                label: 'Yes, deliver it here',
-                style: 'primary',
-                onPress: () => {
-                  pause(false);
-                  void openProof(other, code, method);
-                },
-              },
-              { label: 'No', style: 'cancel', onPress: () => pause(false) },
-            ],
-          });
-        } finally {
-          pause(false);
-          // Without this a "No" cannot stick while the parcel is still in view.
-          seenRef.current.set(normaliseScan(code), Date.now());
+      let chosen: RouteScanTarget | undefined = choices[0];
+      if (choices.length > 1) {
+        const picked = await ask(code, {
+          title: 'Which order is this?',
+          icon: 'package',
+          message: `${code} matches ${choices.length} orders. Pick the one on the parcel.`,
+          actions: [
+            ...choices.map((t) => ({ label: choiceLabel(t.stop), value: t.stop.consignmentId })),
+            { label: 'Cancel', style: 'cancel' as const, value: 'cancel' },
+          ],
+        });
+        chosen = choices.find((t) => t.stop.consignmentId === picked);
+      }
+      if (!chosen) return;
+
+      if (chosen === mine) {
+        await openProof(stop, code, method);
+        return;
+      }
+
+      const other = chosen.stop;
+      const number = mainNumber(other);
+
+      if (chosen.route.id !== route.id) {
+        const name = routeTitle(chosen.route);
+        const choice = await ask(code, {
+          title: `This parcel is on ${name}`,
+          tone: 'warn',
+          icon: 'shuffle',
+          message: `${number} is stop ${other.seq} there.`,
+          actions: [
+            { label: 'Open that stop', style: 'primary', value: 'open' },
+            { label: 'Cancel', style: 'cancel', value: 'cancel' },
+          ],
+        });
+        if (choice === 'open') {
+          router.replace({ pathname: '/route/deliver', params: { id: other.consignmentId } });
         }
         return;
       }
 
-      Vibration.vibrate(ERROR_BUZZ);
-      setFeedback(
-        others.size > 1
-          ? {
-              tone: 'danger',
-              title: 'Matches more than one stop',
-              text: `${code} fits several orders on your route. Scan the parcel's own label instead.`,
-            }
-          : {
-              tone: 'danger',
-              title: 'Not on your route',
-              text: `${code} does not belong to ${stop.orderNo} or any stop still out for delivery.`,
-            },
-      );
+      if (!isDeliverable(other)) {
+        refuse(
+          'Not out for delivery yet',
+          `${number} is stop ${other.seq}, but its delivery has not been started.`,
+        );
+        return;
+      }
+
+      const choice = await ask(code, {
+        title: 'Parcel for another stop',
+        tone: 'warn',
+        icon: 'shuffle',
+        message: `This parcel is stop ${other.seq} (${number}). Deliver it here instead?`,
+        actions: [
+          { label: 'Yes, deliver it here', style: 'primary', value: 'yes' },
+          { label: 'No', style: 'cancel', value: 'no' },
+        ],
+      });
+      if (choice === 'yes') await openProof(other, code, method);
     },
-    [stop, deliverable, openProof, pause],
+    [route, routes, stop, queuedIds, openProof, ask, refuse, router],
   );
 
   const onBarcodeScanned = useCallback(
@@ -290,6 +366,14 @@ export default function DeliverScanScreen() {
     void handleCode(typed, 'KEYED');
   }, [typed, handleCode]);
 
+  /** To the route itself: what is underneath this screen can be another one. */
+  const openRoute = () => {
+    if (!route) return;
+    const to = { pathname: '/route/[routeId]' as const, params: { routeId: route.id } };
+    if (router.canDismiss()) router.dismissTo(to);
+    else router.replace(to);
+  };
+
   const shell = (children: ReactNode, tag?: string) => (
     <View style={[styles.screen, { paddingTop: insets.top }]}>
       <ScreenHeader title="Scan to deliver" tag={tag} />
@@ -298,9 +382,10 @@ export default function DeliverScanScreen() {
   );
 
   if (isLoading) return shell(<LoadingState label="Loading your route…" />);
-  if (isError) return shell(<ErrorState error={error} onRetry={() => void refetch()} />);
+  // Only with nothing to show: weak signal at the door must not take the scanner away.
+  if (isError && !route) return shell(<ErrorState error={error} onRetry={() => void refetch()} />);
 
-  if (!stop) {
+  if (!route || !stop) {
     return shell(
       <View style={[styles.center, { paddingBottom: insets.bottom + 24 }]}>
         <Icon name="map-pin" size={32} color={color.muted} />
@@ -333,19 +418,13 @@ export default function DeliverScanScreen() {
         </Body>
         <Small style={styles.centerText}>
           {delivered
-            ? `${stop.orderNo} has already been delivered.`
-            : `Start your deliveries from the Route tab before scanning ${stop.orderNo}.`}
+            ? `${mainNumber(stop)} has already been delivered.`
+            : `Start the deliveries of ${routeTitle(route)} before scanning ${mainNumber(stop)}.`}
         </Small>
         <PrimaryButton
-          label={delivered ? 'Open the job' : 'Back'}
-          icon={delivered ? 'arrow-right' : 'arrow-left'}
-          onPress={() =>
-            delivered
-              ? router.replace(`/task/${stop.consignmentId}`)
-              : router.canGoBack()
-                ? router.back()
-                : router.replace('/routes')
-          }
+          label={delivered ? 'Open the job' : `Open ${routeTitle(route)}`}
+          icon="arrow-right"
+          onPress={() => (delivered ? router.replace(`/task/${stop.consignmentId}`) : openRoute())}
         />
       </View>,
       `Stop ${stop.seq}`,
@@ -355,6 +434,7 @@ export default function DeliverScanScreen() {
   const address = [stop.receiverLine1, stop.receiverCity, stop.receiverProvince]
     .filter(Boolean)
     .join(', ');
+  const ourNumber = secondNumber(stop);
   const scanning = Boolean(permission?.granted) && !busy && !paused;
 
   return (
@@ -374,7 +454,8 @@ export default function DeliverScanScreen() {
             <Body style={styles.seqText}>{stop.seq}</Body>
           </View>
           <View style={styles.stopBody}>
-            <Mono style={styles.orderNo}>{stop.orderNo}</Mono>
+            <Mono style={styles.orderNo}>{mainNumber(stop)}</Mono>
+            {ourNumber ? <Mono style={styles.ourNumber}>{ourNumber}</Mono> : null}
             <Body style={styles.receiver} numberOfLines={1}>
               {stop.receiverName || 'Receiver'}
             </Body>
@@ -384,7 +465,7 @@ export default function DeliverScanScreen() {
               </Small>
             ) : null}
             <Tiny style={styles.meta}>
-              {stop.pieces} piece{stop.pieces === 1 ? '' : 's'} ·{' '}
+              {routeTitle(route)} · {stop.pieces} piece{stop.pieces === 1 ? '' : 's'} ·{' '}
               {stop.status === 'AT_DELIVERY' ? 'Arrived' : 'On the way'}
             </Tiny>
           </View>
@@ -517,6 +598,8 @@ const styles = StyleSheet.create({
   seqText: { color: color.surface, fontFamily: font.bold, fontSize: 15 },
   stopBody: { flex: 1, gap: 3 },
   orderNo: { fontFamily: font.mono, fontSize: 12.5, color: color.primary },
+  /** Our number under the customer's own one. */
+  ourNumber: { fontSize: 10, color: color.muted },
   receiver: { fontFamily: font.bold, fontSize: 15.5, color: color.ink },
   address: { color: color.body, fontSize: 12.5, lineHeight: 17 },
   meta: { color: color.muted, fontSize: 11.5 },

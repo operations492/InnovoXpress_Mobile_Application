@@ -1,5 +1,9 @@
+import { isAuthRetryableFetchError } from '@supabase/supabase-js';
+import { Platform } from 'react-native';
+
 import { UPGRADE_REQUIRED, markUpdateRequired, versionHeaders } from '@/lib/appUpdate';
 import { env } from '@/lib/env';
+import { checkPhoneClock, learnServerTime } from '@/lib/serverClock';
 import { supabase } from '@/lib/supabase';
 
 /**
@@ -44,8 +48,42 @@ export class SessionExpiredError extends ApiError {
   }
 }
 
+function unreachable(cause: string): ApiError {
+  return new ApiError(
+    0,
+    'NETWORK',
+    'Cannot reach the InnovoXpress server. Your work is saved and will send when you are back online.',
+    { cause },
+  );
+}
+
+/** Longest a request waits for its token. */
+const TOKEN_TIMEOUT_MS = 20_000;
+
+/**
+ * Ask the sign-in library for the token, but not for ever.
+ *
+ * It answers from the phone's storage until the token has aged, and from the network after that.
+ * Nothing gets through without a token, so no answer is reported as no connection, which ends a
+ * pass of the queue. A refresh that only failed on the way must never become a request without a
+ * token: its 401 would sign the driver out.
+ */
+async function tokenInTime<T extends { error: unknown }>(ask: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(unreachable('no answer about the session')), TOKEN_TIMEOUT_MS);
+  });
+  try {
+    const answer = await Promise.race([ask(), late]);
+    if (isAuthRetryableFetchError(answer.error)) throw unreachable(answer.error.message);
+    return answer;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function accessToken(): Promise<string | null> {
-  const { data } = await supabase.auth.getSession();
+  const { data } = await tokenInTime(() => supabase.auth.getSession());
   return data.session?.access_token ?? null;
 }
 
@@ -89,11 +127,16 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
   const { method = 'GET', body, form, headers = {}, signal, timeoutMs = 20_000 } = options;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort);
 
   try {
+    const sentAt = Date.now();
     const res = await fetch(`${env.apiUrl}${path}`, {
       method,
       signal: controller.signal,
@@ -109,6 +152,9 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
       },
       body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
+    // The network cache of iOS may answer a GET, with the date of an older answer.
+    const mayBeOld = Platform.OS === 'ios' && method === 'GET';
+    learnServerTime(res.headers.get('Date'), sentAt, Date.now(), mayBeOld);
 
     if (!res.ok) {
       const error = await toApiError(res);
@@ -123,7 +169,8 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
     return (text ? JSON.parse(text) : undefined) as T;
   } catch (e) {
     if (e instanceof ApiError) throw e;
-    if (e instanceof Error && e.name === 'AbortError') {
+    // Not by the error itself: expo's fetch rejects a stopped request with a plain `Error`.
+    if (timedOut) {
       throw new ApiError(0, 'TIMEOUT', 'The server took too long to answer. Check your signal.');
     }
     /*
@@ -155,12 +202,7 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
       );
     }
 
-    throw new ApiError(
-      0,
-      'NETWORK',
-      'Cannot reach the InnovoXpress server. Your work is saved and will send when you are back online.',
-      { cause },
-    );
+    throw unreachable(cause);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
@@ -169,6 +211,8 @@ async function once<T>(path: string, options: RequestOptions, token: string | nu
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { retryOn401 = true } = options;
+  // Before the token: once that has aged, a request without signal ends there.
+  checkPhoneClock();
   const token = await accessToken();
 
   try {
@@ -177,7 +221,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     if (!(e instanceof ApiError) || e.status !== 401) throw e;
     if (!retryOn401) throw e;
 
-    const { data, error } = await supabase.auth.refreshSession();
+    const { data, error } = await tokenInTime(() => supabase.auth.refreshSession());
     if (error || !data.session) throw new SessionExpiredError();
 
     try {

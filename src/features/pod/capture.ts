@@ -1,5 +1,6 @@
 import * as Crypto from 'expo-crypto';
 import { File, Paths } from 'expo-file-system';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import { Linking, Platform } from 'react-native';
 
@@ -33,17 +34,36 @@ export function newIdempotencyKey(): string {
   return Crypto.randomUUID();
 }
 
-/**
- * ~0.6 quality at 1600px is the sweet spot for this job: legible enough to read
- * a label or a damaged carton in evidence, small enough to upload from a van on
- * a bad connection.
- */
+/** The picker compresses but cannot resize; `shrink` does that. */
 const IMAGE_OPTIONS: ImagePicker.ImagePickerOptions = {
   mediaTypes: ['images'],
   quality: 0.6,
   exif: false,
   allowsEditing: false,
 };
+
+/**
+ * 1600px is the sweet spot for this job: legible enough to read a label or a
+ * damaged carton in evidence, small enough to upload from a van on a bad
+ * connection.
+ */
+const MAX_SIDE = 1600;
+
+async function shrink(asset: ImagePicker.ImagePickerAsset): Promise<UploadFile> {
+  const original = asUploadFile(asset, 'proof-photo');
+  if (Platform.OS === 'web' || Math.max(asset.width, asset.height) <= MAX_SIDE) return original;
+  try {
+    const image = await ImageManipulator.manipulate(asset.uri)
+      .resize(asset.width >= asset.height ? { width: MAX_SIDE } : { height: MAX_SIDE })
+      .renderAsync();
+    const { uri } = await image.saveAsync({ format: SaveFormat.JPEG, compress: 0.7 });
+    return { uri, name: 'proof-photo.jpg', type: 'image/jpeg' };
+  } catch (e) {
+    // A photo that is larger than we want is still a proof.
+    console.warn('[pod] could not shrink the photo:', e instanceof Error ? e.message : String(e));
+    return original;
+  }
+}
 
 /**
  * Picker asset → the shape `fetch` can upload.
@@ -93,7 +113,7 @@ export async function takePhoto(): Promise<UploadFile | null> {
   const result = await ImagePicker.launchCameraAsync(IMAGE_OPTIONS);
   if (result.canceled || !result.assets[0]) return null;
 
-  return asUploadFile(result.assets[0], 'proof-photo');
+  return shrink(result.assets[0]);
 }
 
 /**
@@ -112,7 +132,7 @@ export async function pickPhoto(): Promise<UploadFile | null> {
   const result = await ImagePicker.launchImageLibraryAsync(IMAGE_OPTIONS);
   if (result.canceled || !result.assets[0]) return null;
 
-  return asUploadFile(result.assets[0], 'proof-photo');
+  return shrink(result.assets[0]);
 }
 
 /**

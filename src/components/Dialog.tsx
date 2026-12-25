@@ -72,6 +72,9 @@ const TONE: Record<DialogTone, { icon: IconName; tint: string; soft: string }> =
 
 const OK: DialogAction[] = [{ label: 'OK', style: 'primary' }];
 
+/** More buttons than this may not fit a small phone, so they scroll. */
+const MAX_FIXED_ACTIONS = 5;
+
 interface Entry {
   id: number;
   options: DialogOptions;
@@ -172,6 +175,28 @@ export function DialogHost() {
   const dismissible = options.dismissible ?? true;
   const tone = TONE[options.tone ?? 'info'];
 
+  // A long choice ("Which order is this?") scrolls, and its Cancel stays in view below it.
+  const long = actions.length > MAX_FIXED_ACTIONS;
+  const choices = long ? actions.filter((a) => a.style !== 'cancel') : [];
+  const fixed = long ? actions.filter((a) => a.style === 'cancel') : actions;
+
+  const button = (action: DialogAction) =>
+    action.style === 'primary' || !action.style ? (
+      <PrimaryButton
+        key={action.label}
+        label={action.label}
+        onPress={() => close(current, action)}
+      />
+    ) : (
+      <SecondaryButton
+        key={action.label}
+        label={action.label}
+        tone={action.style === 'danger' ? 'danger' : 'default'}
+        onPress={() => close(current, action)}
+        style={styles.secondary}
+      />
+    );
+
   const dismiss = () => {
     if (dismissible) close(current, null);
   };
@@ -232,7 +257,7 @@ export function DialogHost() {
               // numbers the driver has to compare, and losing the second one to
               // a small screen would defeat the dialog.
               <ScrollView
-                style={styles.messageScroll}
+                style={[styles.messageScroll, long ? styles.messageFixed : null]}
                 contentContainerStyle={styles.messageContent}
                 bounces={false}
               >
@@ -240,25 +265,19 @@ export function DialogHost() {
               </ScrollView>
             ) : null}
 
-            <View style={styles.actions}>
-              {actions.map((action) =>
-                action.style === 'primary' || !action.style ? (
-                  <PrimaryButton
-                    key={action.label}
-                    label={action.label}
-                    onPress={() => close(current, action)}
-                  />
-                ) : (
-                  <SecondaryButton
-                    key={action.label}
-                    label={action.label}
-                    tone={action.style === 'danger' ? 'danger' : 'default'}
-                    onPress={() => close(current, action)}
-                    style={styles.secondary}
-                  />
-                ),
-              )}
-            </View>
+            {long ? (
+              <ScrollView
+                style={styles.choices}
+                contentContainerStyle={styles.choicesContent}
+                bounces={false}
+                // Android hides the bar otherwise, and nothing would say there are more.
+                persistentScrollbar
+              >
+                {choices.map(button)}
+              </ScrollView>
+            ) : null}
+
+            {fixed.length > 0 ? <View style={styles.actions}>{fixed.map(button)}</View> : null}
           </Animated.View>
         </Pressable>
       </Pressable>
@@ -328,9 +347,13 @@ const styles = StyleSheet.create({
    * So the text scrolls and everything else holds its size.
    */
   messageScroll: { alignSelf: 'stretch', flexShrink: 1 },
+  /** With a long choice the buttons give up the space instead, and its message is a line or two. */
+  messageFixed: { flexShrink: 0 },
   messageContent: { paddingVertical: 2 },
   message: { textAlign: 'center', color: color.body, lineHeight: 20, fontFamily: font.regular },
   actions: { alignSelf: 'stretch', gap: 8, marginTop: 12, flexShrink: 0 },
+  choices: { alignSelf: 'stretch', flexShrink: 1, marginTop: 12 },
+  choicesContent: { gap: 8 },
   // Matches PrimaryButton's height so a stack of mixed buttons reads as a set.
   secondary: { justifyContent: 'center', minHeight: 48 },
 });

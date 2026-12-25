@@ -32,8 +32,8 @@ export function StopPaperwork({
 }: {
   documents: OrderDocument[];
   leg: PodLeg;
-  /** Signatures captured here but still on the device. */
-  queuedKinds: Set<string>;
+  /** Signed here on this phone, and not in the server's list yet. */
+  queuedKinds: ReadonlySet<string>;
   busy: boolean;
   /**
    * Both of these take a round trip — opening re-signs the link first, signing

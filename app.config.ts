@@ -69,7 +69,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   scheme: 'innovodriver',
   // Store version, sent as X-App-Version. Raise it for every store release —
   // the server's MIN_DRIVER_APP_VERSION gate compares against it.
-  version: '1.1.0',
+  version: '1.2.0',
   orientation: 'portrait',
   userInterfaceStyle: 'light',
   icon: './assets/icon.png',

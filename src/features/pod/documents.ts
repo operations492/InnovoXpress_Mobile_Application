@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import * as endpoints from '@/api/endpoints';
 import type { OrderDocument, PodLeg, StopDocuments } from '@/api/types';
@@ -38,8 +38,8 @@ export interface StopPaperwork {
   outstanding: OrderDocument[];
   loading: boolean;
   error: unknown;
-  /** Signatures captured here that are still queued on the device. */
-  queuedKinds: Set<string>;
+  /** Signed here on this phone, and not yet in a list read from the server. */
+  queuedKinds: ReadonlySet<string>;
   refresh: () => Promise<void>;
 }
 
@@ -49,27 +49,33 @@ export function useStopPaperwork(
   enabled: boolean,
 ): StopPaperwork {
   const [data, setData] = useState<StopDocuments | null>(null);
-  const [queuedKinds, setQueuedKinds] = useState<Set<string>>(() => new Set());
+  const [queuedKinds, setQueuedKinds] = useState<ReadonlySet<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  /** The newest read. An answer that arrives after a newer one was asked for is left out. */
+  const newest = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!consignmentId || !enabled) return;
 
+    const mine = ++newest.current;
     setLoading(true);
     try {
-      const [fresh, queued] = await Promise.all([
-        endpoints.getStopDocuments(consignmentId, leg),
-        outbox.list(),
-      ]);
-      setData(fresh);
-      setQueuedKinds(
-        new Set(
-          queued
-            .filter((e) => !outbox.isProof(e) && e.consignmentId === consignmentId && e.leg === leg)
-            .map((e) => (outbox.isProof(e) ? '' : e.document)),
-        ),
-      );
+      /*
+       * First, and not with the request: without signal that one fails, and a paper signed on
+       * this phone would go on blocking the stop. Only added to until the list has been read: a
+       * signature that has just left the queue is nowhere else on this phone.
+       */
+      const queued = (await outbox.waiting())
+        .filter(outbox.isDocSignature)
+        .filter((e) => e.consignmentId === consignmentId && e.leg === leg)
+        .map((e) => e.document);
+      setQueuedKinds((kinds) => new Set([...kinds, ...queued]));
+
+      const list = await endpoints.getStopDocuments(consignmentId, leg);
+      if (mine !== newest.current) return;
+      setData(list);
+      setQueuedKinds(new Set(queued));
       setError(null);
     } catch (e) {
       /*
@@ -79,9 +85,9 @@ export function useStopPaperwork(
        * to see which documents they were told to get signed. Replacing the list
        * with an error would take that away at the worst moment.
        */
-      setError(e);
+      if (mine === newest.current) setError(e);
     } finally {
-      setLoading(false);
+      if (mine === newest.current) setLoading(false);
     }
   }, [consignmentId, leg, enabled]);
 

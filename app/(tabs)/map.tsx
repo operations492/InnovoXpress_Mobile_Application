@@ -13,12 +13,23 @@ import {
 } from '@/components/maps';
 
 import { getTask } from '@/api/endpoints';
-import type { DriverRouteStop, TaskDetail } from '@/api/types';
+import type { DriverRoute, DriverRouteStop, TaskDetail } from '@/api/types';
 import { Icon } from '@/components/Icon';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { Body, Display, Tiny } from '@/components/Text';
-import { useMyRoute } from '@/features/route/queries';
-import { nextStop, pickupList, routeOrderIds } from '@/features/route/routeRun';
+import { withQueuedStatus } from '@/features/pod/queuedStatus';
+import { usePendingProofIds, useQueuedStatuses } from '@/features/pod/usePendingProof';
+import { RUN_GC_MS, useMyRoutes } from '@/features/route/queries';
+import {
+  currentRoute,
+  nextStop,
+  openRoutes,
+  pickupList,
+  routeOrderIds,
+  routeTitle,
+  stopsLeft,
+} from '@/features/route/routeRun';
+import { mainNumber, secondNumber } from '@/features/tasks/orderNumber';
 import { isPickupDone, STATUS_LABELS } from '@/features/tasks/statusFlow';
 import { keys, useMyTasks } from '@/features/tasks/queries';
 import { useNow } from '@/lib/clock';
@@ -48,15 +59,17 @@ import { color, font, radius, shadow } from '@/theme/tokens';
  *
  * ## Route mode
  *
- * When dispatch has SENT the driver a planned route, its orders leave the
- * one-pin-per-job layer and are drawn as the route instead: the shared pickup as
+ * When dispatch has SENT the driver planned routes, the orders of every
+ * unfinished one leave the one-pin-per-job layer. One route is drawn at a time,
+ * and a chip per route in the header switches between them: the shared pickup as
  * a "P" pin, one pin per drop numbered with its place in the sequence (done
  * grey, the next one highlighted, the rest in the delivery colour), and the
  * saved road line — or, when the plan has none, dashed straight segments in
  * sequence order, dashed because they are not roads. Every other job keeps its
- * usual pin, and so does a route order collected away from the shared pickup
- * until it is on board — the route layer has no pin for its sender. The sequence is a suggestion, so nothing here stops a driver from
- * opening any stop.
+ * usual pin, and so does an order of the drawn route collected away from the
+ * shared pickup until it is on board — the route layer has no pin for its sender.
+ * The sequence is a suggestion, so nothing here stops a driver from opening any
+ * stop.
  */
 
 /**
@@ -99,7 +112,8 @@ type Kind = keyof typeof KIND;
 
 interface Stop {
   id: string;
-  orderNo: string;
+  /** The order's main number, as shown everywhere else. */
+  number: string;
   status: TaskDetail['status'];
   kind: Kind;
   name: string;
@@ -109,9 +123,10 @@ interface Stop {
   coordinate: { latitude: number; longitude: number };
 }
 
-/** Route pins: done recedes, the next stop stands out, the rest read as drops. */
+/** Route pins: done recedes, sent or not, the next stop stands out, the rest read as drops. */
 const ROUTE_PIN = {
   done: color.muted,
+  sending: color.muted,
   next: color.primary,
   rest: KIND.drop.color,
 } as const;
@@ -131,8 +146,10 @@ interface RoutePin {
   coordinate: { latitude: number; longitude: number };
 }
 
-function statusLabel(status: string): string {
-  return STATUS_LABELS[status as TaskDetail['status']] ?? status;
+/** What to call the state of a route stop. */
+function stopLabel(stop: DriverRouteStop, state: RouteState): string {
+  if (state === 'sending') return 'Sending';
+  return STATUS_LABELS[stop.status as TaskDetail['status']] ?? stop.status;
 }
 
 export default function MapScreen() {
@@ -154,41 +171,59 @@ export default function MapScreen() {
 
   const { data: tasks, isLoading: listLoading, isError, error, refetch } = useMyTasks(false);
 
-  // Route mode only when a sent route actually has stops; a failed route read
-  // simply leaves the map as it always was.
-  const { data: myRoute, isLoading: routeLoading } = useMyRoute();
-  const route = myRoute && myRoute.stops.length > 0 ? myRoute : null;
+  // Route mode only while a sent route is unfinished; a failed route read simply
+  // leaves the map as it always was.
+  const { data: myRoutes, isLoading: routeLoading } = useMyRoutes();
+  const open = useMemo(() => openRoutes(myRoutes ?? []), [myRoutes]);
+  // Delivered, with the proof still on the phone: nothing to drive to any more.
+  const queuedIds = usePendingProofIds();
+  const [pickedRouteId, setPickedRouteId] = useState<string | null>(null);
+  // The route the driver tapped, until it is finished; else the one being worked.
+  const route =
+    open.find((r) => r.id === pickedRouteId) ??
+    currentRoute(open.filter((r) => stopsLeft(r, queuedIds) > 0)) ??
+    currentRoute(open);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  // Route orders are drawn by the route layer, so they get no job pin — and no
-  // detail read either, which on a 25-drop route is most of the fan-out. The
-  // exception is an order collected somewhere other than the route's shared
-  // pickup (ELSEWHERE) that is not on board yet: the route layer has no pin for
-  // its sender, so it keeps its usual "Collect from" job pin until picked up.
+  const drawRoute = (routeId: string) => {
+    setPickedRouteId(routeId);
+    setSelectedId(null);
+  };
+
+  // Orders of EVERY unfinished route get no job pin — and no detail read either,
+  // which on a 25-drop route is most of the fan-out. The routes that are not drawn
+  // count too, or their stops would cover the drawn one as loose jobs. The
+  // exception is an order of the drawn route collected somewhere other than its
+  // shared pickup (ELSEWHERE) that is not on board yet: the route layer has no pin
+  // for its sender, so it keeps its usual "Collect from" job pin until picked up.
   const routeIds = useMemo(() => {
-    if (!route) return new Set<string>();
-    const ids = routeOrderIds(route);
-    for (const s of route.stops) {
+    const ids = routeOrderIds(open);
+    for (const s of route?.stops ?? []) {
       if (s.pickupMode === 'ELSEWHERE' && NOT_COLLECTED.has(s.status)) {
         ids.delete(s.consignmentId);
       }
     }
     return ids;
-  }, [route]);
-  const jobTasks = useMemo(
-    () => (tasks ?? []).filter((t) => !routeIds.has(t.id)),
-    [tasks, routeIds],
+  }, [open, route]);
+  const left = useMemo(
+    () => (tasks ?? []).filter((t) => !queuedIds.has(t.id)),
+    [tasks, queuedIds],
   );
+  const jobTasks = useMemo(() => left.filter((t) => !routeIds.has(t.id)), [left, routeIds]);
 
   const details = useQueries({
     queries: jobTasks.map((t) => ({
       queryKey: keys.task(t.id),
       queryFn: () => getTask(t.id),
       staleTime: 60_000,
+      gcTime: RUN_GC_MS,
     })),
   });
 
-  const loaded = details.filter((d) => d.data).map((d) => d.data as TaskDetail);
+  const queued = useQueuedStatuses();
+  const loaded = details.flatMap((d) =>
+    d.data ? [withQueuedStatus(d.data, queued.get(d.data.id))] : [],
+  );
   const loading = listLoading || details.some((d) => d.isLoading);
 
   /** The stop the driver is heading to next on each job — not both ends of each. */
@@ -206,7 +241,7 @@ export default function MapScreen() {
 
           return {
             id: task.id,
-            orderNo: task.orderNo,
+            number: mainNumber(task),
             status: task.status,
             kind: goingToDelivery ? 'drop' : 'pick',
             name: end.name,
@@ -242,7 +277,9 @@ export default function MapScreen() {
   /** One pin per route drop that has a coordinate, in sequence order. */
   const routePins = useMemo<RoutePin[]>(() => {
     if (!route) return [];
-    const nextId = nextStop(route)?.consignmentId ?? null;
+    const nextId =
+      nextStop({ ...route, stops: route.stops.filter((s) => !queuedIds.has(s.consignmentId)) })
+        ?.consignmentId ?? null;
     return [...route.stops]
       .sort((a, b) => a.seq - b.seq)
       .map((stop): RoutePin | null => {
@@ -250,12 +287,18 @@ export default function MapScreen() {
         return {
           stop,
           state:
-            stop.status === 'DELIVERED' ? 'done' : stop.consignmentId === nextId ? 'next' : 'rest',
+            stop.status === 'DELIVERED'
+              ? 'done'
+              : queuedIds.has(stop.consignmentId)
+                ? 'sending'
+                : stop.consignmentId === nextId
+                  ? 'next'
+                  : 'rest',
           coordinate: { latitude: stop.lat, longitude: stop.lng },
         };
       })
       .filter((p): p is RoutePin => p !== null);
-  }, [route]);
+  }, [route, queuedIds]);
 
   /**
    * The saved road line when the plan has one (`[lat, lng]` pairs, as the
@@ -306,7 +349,7 @@ export default function MapScreen() {
 
   /*
    * `initialRegion` only applies on mount, so a route that arrives after the map
-   * is already up (or a new route replacing the old one) is framed once here.
+   * is already up (or another one the driver switched to) is framed once here.
    * Refetches of the same route never move the map under the driver.
    */
   const framedRouteId = useRef<string | null>(null);
@@ -326,16 +369,14 @@ export default function MapScreen() {
       <View style={styles.legend}>
         {!route || counts.pick > 0 ? <LegendChip kind="pick" count={counts.pick} /> : null}
         {!route || counts.drop > 0 ? <LegendChip kind="drop" count={counts.drop} /> : null}
-        {route ? (
-          <View style={[styles.chip, styles.routeChip]}>
-            <View style={[styles.chipPin, { backgroundColor: ROUTE_PIN.next }]}>
-              <Icon name="truck" size={11} color={color.onPrimary} />
-            </View>
-            <Tiny style={styles.routeChipText} numberOfLines={1}>
-              Route · {route.progress.delivered} of {route.progress.total} delivered
-            </Tiny>
-          </View>
-        ) : null}
+        {open.map((r) => (
+          <RouteChip
+            key={r.id}
+            route={r}
+            drawn={r.id === route?.id}
+            onPress={open.length > 1 ? () => drawRoute(r.id) : undefined}
+          />
+        ))}
         {counts.late > 0 ? (
           <View style={[styles.chip, styles.lateChip]}>
             <Icon name="alert-triangle" size={12} color={color.warn} />
@@ -348,7 +389,8 @@ export default function MapScreen() {
     </View>
   );
 
-  if (isError) {
+  // Only when there is nothing to show: a failed poll must not take the route away.
+  if (isError && !tasks && !route) {
     return (
       <View style={styles.screen}>
         {header}
@@ -372,9 +414,9 @@ export default function MapScreen() {
         {header}
         <EmptyState
           icon="map"
-          title={tasks?.length ? 'No stops to plot' : 'Nothing on your run'}
+          title={left.length > 0 ? 'No stops to plot' : 'Nothing on your run'}
           message={
-            tasks?.length
+            left.length > 0
               ? 'None of your open jobs have map pins yet. Open a job and use Navigate — it falls back to the address.'
               : 'Jobs appear here as soon as dispatch assigns them to you.'
           }
@@ -428,8 +470,8 @@ export default function MapScreen() {
             coordinate={pin.coordinate}
             label={String(pin.stop.seq)}
             pinColor={ROUTE_PIN[pin.state]}
-            title={`${pin.stop.seq}. ${pin.stop.receiverName ?? pin.stop.orderNo}`}
-            description={`${pin.stop.orderNo} · ${statusLabel(pin.stop.status)}`}
+            title={`${pin.stop.seq}. ${pin.stop.receiverName ?? mainNumber(pin.stop)}`}
+            description={`${mainNumber(pin.stop)} · ${stopLabel(pin.stop, pin.state)}`}
             onPress={() => setSelectedId(pin.stop.consignmentId)}
             onCalloutPress={() => setSelectedId(pin.stop.consignmentId)}
           />
@@ -443,7 +485,7 @@ export default function MapScreen() {
               label={kind.label}
               pinColor={kind.color}
               title={`${kind.verb} ${stop.name}`}
-              description={`${stop.line}\n${stop.orderNo} · ${STATUS_LABELS[stop.status]}`}
+              description={`${stop.line}\n${stop.number} · ${STATUS_LABELS[stop.status]}`}
               onCalloutPress={() => router.push(`/task/${stop.id}`)}
             />
           );
@@ -492,7 +534,7 @@ export default function MapScreen() {
                 ]
                   .filter(Boolean)
                   .join(', '),
-                label: selected.stop.receiverName ?? selected.stop.orderNo,
+                label: selected.stop.receiverName ?? mainNumber(selected.stop),
               })
             }
             onOpen={() => router.push(`/task/${selected.stop.consignmentId}`)}
@@ -554,6 +596,61 @@ function LegendChip({ kind, count }: { kind: Kind; count: number }) {
 }
 
 /**
+ * One unfinished route, and how far along it is.
+ *
+ * With several, tapping a chip draws that route and the filled chip is the one on
+ * the map. With one there is nothing to choose, so it is not a button.
+ */
+function RouteChip({
+  route,
+  drawn,
+  onPress,
+}: {
+  route: DriverRoute;
+  drawn: boolean;
+  onPress?: () => void;
+}) {
+  const filled = drawn && onPress !== undefined;
+  const { delivered, total } = route.progress;
+  const label = `${routeTitle(route)} · ${delivered} of ${total} delivered`;
+
+  const content = (
+    <>
+      <View style={[styles.chipPin, { backgroundColor: filled ? color.onPrimary : ROUTE_PIN.next }]}>
+        <Icon name="truck" size={11} color={filled ? ROUTE_PIN.next : color.onPrimary} />
+      </View>
+      <Tiny
+        style={[styles.routeChipText, filled ? styles.routeChipTextOn : null]}
+        numberOfLines={1}
+      >
+        {label}
+      </Tiny>
+    </>
+  );
+
+  if (!onPress) return <View style={[styles.chip, styles.routeChip]}>{content}</View>;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: drawn }}
+      accessibilityLabel={`${label}. Shows this route on the map.`}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.chip,
+        styles.routeChip,
+        styles.routeChipTap,
+        filled ? styles.routeChipOn : null,
+        pressed && !filled ? styles.routeChipPressed : null,
+      ]}
+      hitSlop={3}
+    >
+      {content}
+    </Pressable>
+  );
+}
+
+/**
  * One stop, as a card under the map.
  *
  * The whole card opens the job and a separate button centres the map. That is
@@ -578,7 +675,7 @@ function StopCard({
     <View style={[styles.card, { width }]}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${kind.verb} ${stop.name}, ${stop.orderNo}. Opens the job.`}
+        accessibilityLabel={`${kind.verb} ${stop.name}, ${stop.number}. Opens the job.`}
         onPress={onOpen}
         style={({ pressed }) => [styles.cardBody, pressed ? styles.cardPressed : null]}
       >
@@ -644,7 +741,9 @@ function RouteStopCard({
   onNavigate: () => void;
   onOpen: () => void;
 }) {
-  const name = stop.receiverName ?? stop.orderNo;
+  const orderNumber = mainNumber(stop);
+  const ourNumber = secondNumber(stop);
+  const name = stop.receiverName ?? orderNumber;
   const line = [stop.receiverLine1, stop.receiverCity].filter(Boolean).join(', ');
   // Either bound alone is still worth showing ("By 14:00"); formatWindow words it.
   const slot =
@@ -688,8 +787,13 @@ function RouteStopCard({
           </Tiny>
         ) : null}
         <Tiny style={styles.cardLine} numberOfLines={1}>
-          {stop.orderNo} · {statusLabel(stop.status)}
+          {orderNumber} · {stopLabel(stop, state)}
         </Tiny>
+        {ourNumber ? (
+          <Tiny style={styles.cardSmall} numberOfLines={1}>
+            {ourNumber}
+          </Tiny>
+        ) : null}
 
         {slot ? (
           <View style={styles.cardFoot}>
@@ -714,7 +818,7 @@ function RouteStopCard({
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Open ${stop.orderNo}`}
+          accessibilityLabel={`Open ${orderNumber}`}
           onPress={onOpen}
           style={({ pressed }) => [
             styles.routeAction,
@@ -786,6 +890,11 @@ const styles = StyleSheet.create({
 
   routeChip: { backgroundColor: color.primarySoft },
   routeChipText: { color: color.primary, fontFamily: font.bold, fontSize: 12, flexShrink: 1 },
+  // Taller than the chips that only report, because this one is pressed.
+  routeChipTap: { paddingVertical: 7 },
+  routeChipOn: { backgroundColor: color.primary },
+  routeChipTextOn: { color: color.onPrimary },
+  routeChipPressed: { backgroundColor: color.primaryPressed },
 
   map: { flex: 1 },
 
@@ -849,6 +958,7 @@ const styles = StyleSheet.create({
   },
   cardName: { fontFamily: font.semibold, fontSize: 14.5, color: color.ink },
   cardLine: { fontSize: 11.5, color: color.muted },
+  cardSmall: { fontSize: 10.5, color: color.muted },
   cardFoot: {
     flexDirection: 'row',
     alignItems: 'center',

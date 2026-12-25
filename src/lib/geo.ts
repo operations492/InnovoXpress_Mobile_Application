@@ -12,7 +12,10 @@ export interface LatLng {
   lng: number;
 }
 
-/** Used when the server does not send ARRIVAL_RADIUS_M (an older backend). */
+/**
+ * Used until the server has said its own (`/auth/me`), so it must not be wider: an app
+ * opened without signal would let the driver mark arrivals the server refuses hours later.
+ */
 export const DEFAULT_ARRIVAL_RADIUS_M = 100;
 
 /** Never more than this, however weak the GPS fix. */
@@ -49,7 +52,7 @@ export function pinOf(
  * How far away still counts as arrived.
  *
  * A weak fix gets the benefit of the doubt — its own reported error, up to
- * 100 m — so a driver at a dock with a ±60 m fix is not refused at 340 m. Capped
+ * 100 m — so a driver at a dock with a ±60 m fix is not refused at 140 m. Capped
  * at 500 m so a terrible fix cannot stretch it further.
  */
 export function allowedMetres(radiusM: number, accuracyM: number | null | undefined): number {

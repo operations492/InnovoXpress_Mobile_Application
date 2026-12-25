@@ -1,8 +1,10 @@
 import { useCallback } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import * as Crypto from 'expo-crypto';
+import { ApiError } from '@/api/client';
 import * as endpoints from '@/api/endpoints';
-import type { ChatMessage, ChatMessagesPage } from '@/api/types';
+import type { ChatMessage, ChatMessagesPage, TaskDetail } from '@/api/types';
+import { keys as taskKeys } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
 import * as demoChat from './demoChat';
 
@@ -24,6 +26,8 @@ import * as demoChat from './demoChat';
 
 export const keys = {
   conversations: ['chat', 'conversations'] as const,
+  /** One order's chat, by the ORDER's id. */
+  order: (consignmentId: string) => ['chat', 'order', consignmentId] as const,
   messages: (conversationId: string) => ['chat', 'messages', conversationId] as const,
   attachment: (conversationId: string, messageId: string) =>
     ['chat', 'attachment', conversationId, messageId] as const,
@@ -39,6 +43,20 @@ export function useConversations() {
     // missed broadcast self-correcting.
     refetchInterval: 30_000,
     staleTime: 10_000,
+  });
+}
+
+/**
+ * The chat of one order.
+ *
+ * A POST inside a query on purpose: it answers the same thread every time, and
+ * asking on every open is what lets in a driver whose login is newer than the job.
+ */
+export function useOrderChat(consignmentId: string | undefined) {
+  return useQuery({
+    queryKey: keys.order(consignmentId ?? 'none'),
+    queryFn: () => endpoints.openOrderChat(consignmentId as string),
+    enabled: Boolean(consignmentId),
   });
 }
 
@@ -85,6 +103,16 @@ function upsertMessage(page: ChatMessagesPage | undefined, message: ChatMessage)
   return { ...base, data: next };
 }
 
+/**
+ * The server refused a message: this thread may have stopped being the driver's since the
+ * last poll. Read it now, so that it closes at once and not up to 15 seconds later.
+ */
+function recheckIfRefused(qc: QueryClient, conversationId: string, error: unknown): void {
+  if (error instanceof ApiError && (error.status === 403 || error.status === 409)) {
+    void qc.invalidateQueries({ queryKey: keys.messages(conversationId) });
+  }
+}
+
 export function useSendMessage(conversationId: string, senderId: string | undefined) {
   const qc = useQueryClient();
 
@@ -126,6 +154,7 @@ export function useSendMessage(conversationId: string, senderId: string | undefi
       );
       void qc.invalidateQueries({ queryKey: keys.conversations });
     },
+    onError: (e) => recheckIfRefused(qc, conversationId, e),
   });
 }
 
@@ -144,6 +173,7 @@ export function useSendAttachment(conversationId: string) {
       );
       void qc.invalidateQueries({ queryKey: keys.conversations });
     },
+    onError: (e) => recheckIfRefused(qc, conversationId, e),
   });
 }
 
@@ -175,7 +205,7 @@ export function useAttachmentLinks(conversationId: string, messageId: string, en
  * which is the server's own rule — marking past messages nobody looked at is how
  * an unread badge stops meaning anything.
  */
-export function useMarkRead(conversationId: string | undefined) {
+export function useMarkRead(conversationId: string | undefined, onRead?: () => void) {
   const qc = useQueryClient();
 
   return useCallback(
@@ -184,13 +214,30 @@ export function useMarkRead(conversationId: string | undefined) {
 
       void endpoints
         .markRead(conversationId, lastMessageId)
-        .then(() => qc.invalidateQueries({ queryKey: keys.conversations }))
+        .then(() => {
+          onRead?.();
+          return qc.invalidateQueries({ queryKey: keys.conversations });
+        })
         // A failed read receipt is not worth a word to the driver: the badge is
         // stale for one poll and corrects itself.
         .catch(() => undefined);
     },
-    [conversationId, qc],
+    [conversationId, onRead, qc],
   );
+}
+
+/** Take the unread count off a job once its chat has been read. */
+export function useClearChatBadge(consignmentId: string | undefined) {
+  const qc = useQueryClient();
+
+  return useCallback(() => {
+    if (!consignmentId) return;
+    const job = taskKeys.task(consignmentId);
+    qc.setQueryData<TaskDetail>(job, (task) => task && { ...task, chatUnread: 0 });
+    // Writing the zero makes the whole job look freshly read, which it was not.
+    void qc.invalidateQueries({ queryKey: job });
+    void qc.invalidateQueries({ queryKey: taskKeys.tasks });
+  }, [consignmentId, qc]);
 }
 
 /** A fresh id per ATTEMPT. Reused across retries — see the note at the top. */

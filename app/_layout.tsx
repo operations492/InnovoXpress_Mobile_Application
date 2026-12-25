@@ -35,13 +35,14 @@ import {
 
 import { ApiError, SessionExpiredError } from '@/api/client';
 import { DemoBanner } from '@/components/DemoBanner';
-import { DialogHost } from '@/components/Dialog';
+import { DialogHost, showDialog } from '@/components/Dialog';
 import { LocationGate } from '@/components/LocationGate';
 import { UpdateRequired } from '@/components/UpdateRequired';
 import { LoadingState } from '@/components/States';
 import { PushNotifications } from '@/features/notifications/PushNotifications';
 import { startRoutePushRefresh } from '@/features/notifications/push';
 import { startProofSync } from '@/features/pod/sync';
+import { applyMoved, refetchRun } from '@/features/tasks/queries';
 import { useUpdateRequired } from '@/lib/appUpdate';
 import { env } from '@/lib/env';
 import { startQueryFocusTracking } from '@/lib/queryFocus';
@@ -138,20 +139,19 @@ export default function RootLayout() {
   useEffect(startQueryFocusTracking, []);
 
   /*
-   * Drains any proof captured while the phone had no signal.
+   * Sends the steps and proofs the driver's taps leave in the queue.
    *
-   * At the root rather than on the POD screen, because the whole point is that
+   * At the root rather than on the screens, because the whole point is that
    * it runs when that screen is long gone — the driver captured in a basement
-   * three stops ago and has not thought about it since. Refreshing the task
-   * queries afterwards is what makes the job show as delivered once it lands —
-   * and the route, whose stops and progress the same proof (or a queued batch
-   * pickup) just moved.
+   * three stops ago and has not thought about it since. Refreshing the queries
+   * afterwards is what makes the job show as delivered once it lands.
    */
   useEffect(
     () =>
-      startProofSync(() => {
-        void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-        void queryClient.invalidateQueries({ queryKey: ['route'] });
+      startProofSync({
+        moved: (ids, status) => applyMoved(queryClient, ids, status),
+        changed: () => refetchRun(queryClient),
+        tell: (notice) => void showDialog({ ...notice, tone: 'warn' }),
       }),
     [queryClient],
   );
