@@ -95,6 +95,11 @@ export interface Me {
     code: string | null;
     active: boolean;
     onShift: boolean;
+    /**
+     * The vehicle inspection form, sent only to in-house drivers. Null hides it.
+     * Optional: an older server omits it.
+     */
+    inspectionUrl?: string | null;
   } | null;
 }
 

@@ -19,6 +19,7 @@ import { SecondaryButton } from '@/components/Button';
 import { Icon } from '@/components/Icon';
 import { ShiftStatus } from '@/components/ShiftStatus';
 import { messageFor } from '@/components/States';
+import { openDocumentUrl } from '@/components/StopPaperwork';
 import { Body, Display, SectionLabel, Small, Tiny } from '@/components/Text';
 import * as buffer from '@/features/location/buffer';
 import * as tracking from '@/features/location/tracking';
@@ -233,6 +234,7 @@ export default function MoreScreen() {
   }, [me, photoBusy, removeAvatar, setAvatar]);
 
   const driver = me?.driver;
+  const inspectionUrl = driver?.inspectionUrl;
 
   return (
     <ScrollView
@@ -315,6 +317,24 @@ export default function MoreScreen() {
             <ShiftStatus />
           </View>
         </Card>
+
+        {/* In-house drivers only: the server sends the link to nobody else. */}
+        {inspectionUrl ? (
+          <>
+            <SectionLabel style={styles.sectionLabel}>Vehicle</SectionLabel>
+            <Card style={styles.card}>
+              <DetailRow
+                icon="truck"
+                label="Vehicle"
+                value="Vehicle inspection"
+                sub="Fill in when you take or return a vehicle"
+                onPress={() => void openInspection(inspectionUrl)}
+                accent
+                last
+              />
+            </Card>
+          </>
+        ) : null}
 
         {/*
           Only when something is stuck. Every other day these would be noise;
@@ -448,6 +468,15 @@ export default function MoreScreen() {
 }
 
 const WEBSITE = 'https://www.innovoxpress.com';
+
+async function openInspection(url: string): Promise<void> {
+  if (await openDocumentUrl(url)) return;
+  void showDialog({
+    title: 'Could not open the vehicle inspection',
+    tone: 'danger',
+    message: 'This phone has no app that can open it. Try again, or call dispatch.',
+  });
+}
 
 function refusedLabel(entry: RefusedEntry): string {
   if (podOutbox.isStep(entry)) return `"${STATUS_LABELS[entry.status]}" not accepted`;
