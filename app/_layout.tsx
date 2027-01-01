@@ -39,6 +39,7 @@ import { DialogHost, showDialog } from '@/components/Dialog';
 import { LocationGate } from '@/components/LocationGate';
 import { UpdateRequired } from '@/components/UpdateRequired';
 import { LoadingState } from '@/components/States';
+import { applyShift, refetchShifts, useShiftCopy } from '@/features/customerShift/queries';
 import { PushNotifications } from '@/features/notifications/PushNotifications';
 import { startRoutePushRefresh } from '@/features/notifications/push';
 import { startProofSync } from '@/features/pod/sync';
@@ -150,6 +151,10 @@ export default function RootLayout() {
     () =>
       startProofSync({
         moved: (ids, status) => applyMoved(queryClient, ids, status),
+        shift: async (shift) => {
+          if (shift) await applyShift(queryClient, shift);
+          else refetchShifts(queryClient);
+        },
         changed: () => refetchRun(queryClient),
         tell: (notice) => void showDialog({ ...notice, tone: 'warn' }),
       }),
@@ -236,6 +241,7 @@ function AuthGate() {
   const { session, initialising } = useAuth();
   const segments = useSegments();
   const router = useRouter();
+  useShiftCopy(session?.user.id);
 
   useEffect(() => {
     if (initialising) return;

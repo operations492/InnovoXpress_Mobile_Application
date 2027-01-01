@@ -170,6 +170,7 @@ npx expo-doctor         # 21/21 at time of writing
 | Items & packages | `app/task/[id]/items.tsx` | `GET /api/consignments/:id` |
 | Proof capture | `app/task/[id]/complete.tsx` | `POST /api/consignments/:id/pod/:leg` |
 | Chat of a job | `app/task/[id]/chat.tsx` | `POST /api/consignments/:id/chat`, then `/api/chat/conversations/:id/*` |
+| Customer shift · ask for one | `app/shift/[id].tsx`, `app/shift/ask.tsx`, the card on Tasks | `/api/customer-shifts/mine` and below it |
 
 Plus position reporting while on shift → `POST /api/drivers/me/locations`.
 
@@ -217,8 +218,8 @@ rather than nowhere.
 ### Working without signal
 
 Every step and every proof is **saved on the phone first**, then the screen moves on,
-then it is sent. There is one queue for all of it, steps, proofs, document signatures
-and batch pickups: `src/features/pod/outbox.ts` holds it, `sync.ts` sends it. An entry
+then it is sent. There is one queue for all of it, steps, proofs, document signatures,
+batch pickups and the Start and End of a customer shift: `src/features/pod/outbox.ts` holds it, `sync.ts` sends it. An entry
 leaves the phone only when the server has it, when the driver deletes it, or at
 sign-out. There is no limit on how many can wait.
 
@@ -255,6 +256,7 @@ sign-out. There is no limit on how many can wait.
 | 409 on a document signature | Asks the server whether it is stored already. Yes: done. No: Needs attention |
 | 409 on a proof | Needs attention. A proof that is stored is answered 200, by its key, so "already captured" is about another proof |
 | Any other 4xx, or an order refused in the answer to a step or a batch pickup | Needs attention at once, and the next entry goes |
+| Start or End of a customer shift | Has rules of its own, see "Customer shifts" |
 | Accepted, but dispatch had changed some orders of a pickup (`savedToHistory`) | Done. A message names them: take them only if the app shows Picked Up, else ask dispatch |
 
 **Needs attention** is on the More tab, which carries a badge with the number. Each
@@ -306,6 +308,31 @@ finished ones included, in **one query** (`src/features/route/queries.ts`):
 An order with an External ID is shown by that number, with ours small beside it. Use
 `mainNumber` and `secondNumber` (`src/features/tasks/orderNumber.ts`).
 
+### Customer shifts
+
+Some customers pay a driver by the hour, and then the driver works a **customer shift** there,
+"Dynacare shift" on the screen. It has nothing to do with the on-duty shift on the More tab,
+so always write the customer's name with it. `src/features/customerShift/` holds it, and
+`GET /api/customer-shifts/mine` returns it: whom the driver may ask for, the open shift and the
+last two weeks. While no customer pays by the hour the app shows nothing about it.
+
+- **Start and End are saved on the phone first**, in the queue above, with or without signal.
+  The time is that of the tap. The position is added a moment later, when the phone has one,
+  and nothing waits for it. `withTaps` in `shift.ts` shows the shift as if the tap had arrived.
+- **They are never given up and never kept once refused.** No signal, 401, 408, 426, 429 and
+  every 5xx: sent again, without a limit, while the orders behind them go on. Any other 4xx
+  is the end of it: the entry goes, and the driver reads the server's message. Two answers say
+  nothing about the tap and are tried again: 404 (this server has no customer shifts) and 409
+  `SHIFT_BUSY`.
+- **`keptAsHistory`** means that the shift had been changed or had run out before the tap
+  arrived. The server keeps the time and tells dispatch, and a message tells the driver.
+- **Everything else needs signal**: ask, accept, decline, withdraw, report a problem. Without it
+  the driver is told that dispatch did not get it, with a button to call.
+- **The last answer is kept on the phone** (`copy.ts`), with the login it belongs to, so End is
+  there after a restart without signal.
+- **Signing out does not end it.** The sign-out question says so, and it names a Start or End
+  that would be lost.
+
 ### Chat inside a job
 
 Each order has its own thread between the driver and everyone at dispatch. It is opened
@@ -335,6 +362,9 @@ one of them is still in use.
 first**: an older one refuses every step and proof that carries them. And the app needs a
 **new native build**, because `expo-image-manipulator` is a native module that older
 builds, development builds too, do not contain.
+
+1.3.0 adds customer shifts and no native module. With a backend that does not know them the
+app is as it was in 1.2.0, so either may go live first.
 
 ### Shift and position
 
@@ -390,8 +420,11 @@ src/
              queries      TanStack Query hooks and cache invalidation
              listedJob    a job not read yet, from the jobs list and the route
     pod/     capture      camera, library, signature → upload files
-             outbox       the queue on disk: steps and proofs
+             outbox       the queue on disk: steps, proofs, customer shift taps
              sync         sends it, in order, and sorts out what comes back
+    customerShift/shift   what the driver sees of it, with the waiting taps on top
+             copy         the last answer, kept on the phone
+             queries      the hooks, Start and End, and what needs signal
     location/tracking     background task, permissions, flush
              buffer       offline queue on disk
   state/     AuthProvider Supabase session

@@ -69,12 +69,15 @@ export interface PushData {
     | 'chat-message'
     | 'route-assigned'
     | 'route-updated'
-    | 'route-cancelled';
+    | 'route-cancelled'
+    | 'customer-shift';
   taskId?: string;
   conversationId?: string;
   /** On a `chat-message` from an order's own chat: the order it belongs to. */
   consignmentId?: string;
   routeId?: string;
+  /** On a `customer-shift`: the shift at a customer who pays by the hour. A tap opens it. */
+  shiftId?: string;
 }
 
 /** The kinds dispatch sends when it sends, resends or clears a planned route. */

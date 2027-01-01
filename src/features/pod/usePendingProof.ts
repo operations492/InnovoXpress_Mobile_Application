@@ -2,7 +2,7 @@ import { useMemo, useSyncExternalStore } from 'react';
 
 import type { ConsignmentStatus, PodLeg } from '@/api/types';
 import * as outbox from './outbox';
-import type { OutboxEntry, RefusedEntry } from './outbox';
+import type { OutboxEntry, PendingShiftStep, RefusedEntry } from './outbox';
 import { queuedStatuses } from './queuedStatus';
 
 /**
@@ -42,6 +42,12 @@ export function usePendingProof(consignmentId: string | undefined, leg: PodLeg):
       (outbox.isBatchPickup(e) ? leg === 'PICKUP' : outbox.isProof(e) && e.leg === leg) &&
       outbox.orderIdsOf(e).some((id) => id === consignmentId),
   );
+}
+
+/** Starts and ends of customer shifts that are on this phone and not at the server yet, oldest first. */
+export function useQueuedShiftTaps(): PendingShiftStep[] {
+  const entries = useOutbox();
+  return useMemo(() => entries.filter(outbox.isShiftStep), [entries]);
 }
 
 /** How many steps and proofs are on their way. */

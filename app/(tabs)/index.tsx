@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useQueryClient } from '@tanstack/react-query';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { DriverTask } from '@/api/types';
 import { SecondaryButton } from '@/components/Button';
@@ -21,6 +22,8 @@ import { FilterButton, TaskFilterSheet } from '@/components/TaskFilterSheet';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States';
 import { TaskCard } from '@/components/TaskCard';
 import { Tiny } from '@/components/Text';
+import { CustomerShiftCard } from '@/features/customerShift/CustomerShiftCard';
+import { refetchShifts } from '@/features/customerShift/queries';
 import { usePendingProofIds } from '@/features/pod/usePendingProof';
 import { useMyRoutes } from '@/features/route/queries';
 import { routeOrderIds } from '@/features/route/routeRun';
@@ -80,6 +83,7 @@ const NO_ROUTE_IDS: ReadonlySet<string> = new Set<string>();
 
 export default function TasksScreen() {
   const router = useRouter();
+  const qc = useQueryClient();
   const insets = useSafeAreaInsets();
   const { onShift } = useShift();
   const now = useNow();
@@ -504,10 +508,14 @@ export default function TasksScreen() {
     </ScrollView>
   );
 
+  // The same place in every branch, so it stays put while the list loads or fails.
+  const shiftCard = <CustomerShiftCard />;
+
   if (isLoading) {
     return (
       <View style={styles.screen}>
         {header}
+        {shiftCard}
         {laneTabs}
 
         <LoadingState label="Loading your run…" />
@@ -520,6 +528,7 @@ export default function TasksScreen() {
     return (
       <View style={styles.screen}>
         {header}
+        {shiftCard}
         {laneTabs}
 
         <ErrorState error={error} onRetry={() => void refetch()} />
@@ -530,6 +539,7 @@ export default function TasksScreen() {
   return (
     <View style={styles.screen}>
       {header}
+      {shiftCard}
       {laneTabs}
 
       {/*
@@ -615,6 +625,7 @@ export default function TasksScreen() {
               void refetch();
               // A route dispatch just sent moves its orders out of the lanes on the same pull.
               void myRoutes.refetch();
+              refetchShifts(qc);
             }}
             tintColor={color.primary}
             colors={[color.primary]}

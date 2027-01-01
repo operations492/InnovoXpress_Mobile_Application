@@ -14,8 +14,8 @@ import type { UploadFile } from './capture';
 
 /**
  * An offline queue for everything a driver does to an order: the steps (Start,
- * Arrived, Start deliveries) and the proof. It began as the proof's alone, which is
- * why the storage names still say so.
+ * Arrived, Start deliveries) and the proof. And for the Start and End of a customer's
+ * shift. It began as the proof's alone, which is why the storage names still say so.
  *
  * A courier captures proof in exactly the places a phone has no signal:
  * basements, lifts, metal-clad loading bays. Before this, an upload that failed
@@ -85,6 +85,29 @@ export interface PendingStep {
   tries?: number;
   /** See `PendingProof.refused`. */
   refused?: Refusal;
+}
+
+/**
+ * Start or End of a shift at a customer who pays by the hour.
+ *
+ * Never counted, and never kept once refused: it waits until the server answers, and any
+ * answer about it is final (`onShiftFailure` in sync.ts).
+ */
+export interface PendingShiftStep {
+  kind: 'shift-step';
+  id: string;
+  shiftId: string;
+  /** To name it in a message when the shift has left the phone. */
+  customer: string;
+  step: 'start' | 'end';
+  /** When the driver tapped. Somebody is paid by it, so nothing ever changes it. */
+  occurredAt: string;
+  /** Added a moment after the tap, when the phone knows where it is. */
+  fix?: TapFix;
+  queuedAt: string;
+  armed: boolean;
+  tries?: undefined;
+  refused?: undefined;
 }
 
 /** The number is kept so the queue can name an order that has left the phone's lists. */
@@ -225,7 +248,7 @@ export interface PendingBatchPickup extends Taken {
 export type PendingUpload = PendingProof | PendingDocSignature;
 
 /** Anything the outbox carries. Drained oldest-first per order, whatever the kind. */
-export type OutboxEntry = PendingUpload | PendingBatchPickup | PendingStep;
+export type OutboxEntry = PendingUpload | PendingBatchPickup | PendingStep | PendingShiftStep;
 
 /** An entry the server would not take. */
 export type RefusedEntry = OutboxEntry & { refused: Refusal };
@@ -245,6 +268,10 @@ export function isDocSignature(entry: OutboxEntry): entry is PendingDocSignature
 
 export function isStep(entry: OutboxEntry): entry is PendingStep {
   return entry.kind === 'step';
+}
+
+export function isShiftStep(entry: OutboxEntry): entry is PendingShiftStep {
+  return entry.kind === 'shift-step';
 }
 
 /** On its way: handed to the queue, and not refused by the server. */
@@ -362,14 +389,18 @@ function exclusive<T>(operation: () => Promise<T>): Promise<T> {
 
 /** The stored files an entry owns: two for a proof or a batch pickup, one for a signature, none for a step. */
 function filesOf(entry: OutboxEntry): StoredFile[] {
-  if (isStep(entry)) return [];
+  if (isStep(entry) || isShiftStep(entry)) return [];
   return isProof(entry) || isBatchPickup(entry)
     ? [entry.photo, entry.signature]
     : [entry.signature];
 }
 
-/** The orders an entry is about: several for a batch pickup or a route's step, one for anything else. */
+/**
+ * The orders an entry is about: several for a batch pickup or a route's step, one for anything else.
+ * A customer's shift stands in for an order, so that its End never overtakes its Start.
+ */
 export function orderIdsOf(entry: OutboxEntry): string[] {
+  if (isShiftStep(entry)) return [`shift:${entry.shiftId}`];
   return isBatchPickup(entry) || isStep(entry)
     ? entry.orders.map((o) => o.consignmentId)
     : [entry.consignmentId];
@@ -419,6 +450,35 @@ export function enqueueStep(
       armed: true,
     };
     await writeAll([...(await readAll()), entry]);
+  });
+}
+
+/** Save Start or End. Resolves with its id once it is on the phone's storage, like `enqueueStep`. */
+export function enqueueShiftStep(
+  input: Pick<PendingShiftStep, 'shiftId' | 'customer' | 'step' | 'occurredAt'>,
+): Promise<string> {
+  return exclusive(async () => {
+    const entry: PendingShiftStep = {
+      kind: 'shift-step',
+      id: `shift-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      shiftId: input.shiftId,
+      customer: input.customer,
+      step: input.step,
+      occurredAt: input.occurredAt,
+      queuedAt: new Date().toISOString(),
+      armed: true,
+    };
+    await writeAll([...(await readAll()), entry]);
+    return entry.id;
+  });
+}
+
+/** Say where a Start or End was tapped. It may be on its way already: then this changes nothing. */
+export function addFix(id: string, fix: TapFix): Promise<void> {
+  return exclusive(async () => {
+    await writeAll(
+      (await readAll()).map((e) => (e.id === id && isShiftStep(e) ? { ...e, fix } : e)),
+    );
   });
 }
 
@@ -760,7 +820,7 @@ export function recordAttempt(id: string): Promise<number> {
   return exclusive(async () => {
     let tries = 0;
     const next = (await readAll()).map((e) => {
-      if (e.id !== id) return e;
+      if (e.id !== id || isShiftStep(e)) return e;
       tries = (e.tries ?? 0) + 1;
       return { ...e, tries };
     });
@@ -785,7 +845,7 @@ export function markRefused(
     const refused: Refusal = { ...reason, at: new Date().toISOString() };
     await writeAll(
       (await readAll()).map((e) => {
-        if (e.id !== id) return e;
+        if (e.id !== id || isShiftStep(e)) return e;
         if (onlyOrders && isBatchPickup(e)) {
           return { ...e, orders: e.orders.filter((o) => onlyOrders.has(o.consignmentId)), refused };
         }

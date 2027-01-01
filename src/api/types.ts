@@ -340,6 +340,66 @@ export interface ShiftResponse {
   shiftEndedAt: string | null;
 }
 
+// --------------------------------------------- /customer-shifts/mine
+
+export type CustomerShiftStatus =
+  | 'ASKED'
+  | 'WAITING'
+  | 'READY'
+  | 'RUNNING'
+  | 'ENDED'
+  | 'DECLINED'
+  | 'REFUSED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+
+/**
+ * A shift worked at a customer who pays by the hour. Not the on/off shift of `ShiftResponse`,
+ * which only says that the driver is signed in.
+ */
+export interface DriverShift {
+  id: string;
+  status: CustomerShiftStatus;
+  /** Who began it: dispatch asked, the driver asked, or dispatch added it by hand. */
+  origin: 'DISPATCH' | 'DRIVER' | 'MANUAL';
+  client: { id: string; name: string };
+  plannedStartAt: string | null;
+  /** Until when it may be answered, approved or started. */
+  expiresAt: string | null;
+  note: string | null;
+  requestedAt: string;
+  requestedBy: string;
+  approvedBy: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  breakSeconds: number;
+  /** Null until it has ended. */
+  paidSeconds: number | null;
+  correction: { by: string | null; reason: string | null } | null;
+  closedAt: string | null;
+  closedBy: string | null;
+  /** The driver gave it up: no news to them. */
+  withdrawn: boolean;
+  closeReason: string | null;
+  /** `text` is null when the server itself found something to check. */
+  issue: { text: string | null; resolved: boolean; answer: string | null } | null;
+}
+
+export interface MyCustomerShifts {
+  /** The customers a shift can be asked for. */
+  customers: { id: string; name: string }[];
+  /** The one that is open: asked, waiting, ready or running. */
+  current: DriverShift | null;
+  /** The closed ones of the last two weeks, newest first. */
+  recent: DriverShift[];
+}
+
+export interface ShiftTapAnswer {
+  data: DriverShift;
+  /** `keptAsHistory`: the tap no longer fitted. The times stay, and dispatch was told. */
+  outcome: 'done' | 'alreadyDone' | 'keptAsHistory';
+}
+
 /* ------------------------------------------------------------------ chat */
 
 /** A person in a thread. Drivers only ever see themselves and dispatch staff. */

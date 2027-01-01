@@ -5,6 +5,7 @@ import { useRouter } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { keys as chatKeys } from '@/features/chat/queries';
+import { refetchShifts } from '@/features/customerShift/queries';
 import { keys } from '@/features/tasks/queries';
 import { env } from '@/lib/env';
 import { useAuth } from '@/state/AuthProvider';
@@ -128,6 +129,11 @@ export function PushNotifications() {
         return;
       }
 
+      if (data.kind === 'customer-shift') {
+        refetchShifts(qc);
+        return;
+      }
+
       void qc.invalidateQueries({ queryKey: keys.tasks });
     });
     return () => sub.remove();
@@ -164,6 +170,12 @@ export function PushNotifications() {
           return;
         }
         router.push(`/chat/${data.conversationId}`);
+        return;
+      }
+
+      if (data.kind === 'customer-shift' && data.shiftId) {
+        refetchShifts(qc);
+        router.navigate({ pathname: '/shift/[id]', params: { id: data.shiftId } });
         return;
       }
 

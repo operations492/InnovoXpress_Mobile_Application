@@ -2,20 +2,23 @@ import { AppState, Platform } from 'react-native';
 
 import { ApiError } from '@/api/client';
 import * as endpoints from '@/api/endpoints';
-import type { BulkFailure, ConsignmentStatus } from '@/api/types';
+import type { BulkFailure, ConsignmentStatus, DriverShift } from '@/api/types';
+import { putInCopy } from '@/features/customerShift/copy';
 import { mainNumber } from '@/features/tasks/orderNumber';
 import { env } from '@/lib/env';
+import { formatSeconds } from '@/lib/format';
 import * as outbox from './outbox';
 import type {
   OutboxEntry,
   PendingBatchPickup,
+  PendingShiftStep,
   PendingStep,
   PendingUpload,
   StepOrder,
 } from './outbox';
 
 /**
- * Sending whatever is waiting: steps and proof.
+ * Sending whatever is waiting: steps, proof, and the start and end of customer shifts.
  *
  * Mirrors `features/location/tracking.ts`'s flush, including the re-drain loop,
  * because the same hazard applies: several things can ask for a flush at once —
@@ -38,9 +41,14 @@ export interface QueueEvents {
    * screens never fall back to the old status in between.
    */
   moved: (ids: string[], status: ConsignmentStatus) => Promise<void>;
-  /** Something was sent or refused in the pass that just ended: read the jobs again. */
+  /**
+   * A customer's shift as the server has it after a Start or End, awaited like `moved`. Null when
+   * the tap was refused: read it again.
+   */
+  shift: (shift: DriverShift | null) => Promise<void>;
+  /** Something of the orders was sent or refused in the pass that just ended: read the jobs again. */
   changed: () => void;
-  /** Something the driver has to know about, one message per pass. */
+  /** Something the driver has to know about, one message per pass, and one about a shift. */
   tell: (notice: Notice) => void;
 }
 export interface Notice {
@@ -53,6 +61,7 @@ let events: QueueEvents | null = null;
 let settled = false;
 let refusal: string | null = null;
 let changedOrders: string[] = [];
+let shiftNotice: Notice | null = null;
 
 /** One message for the whole pass, taken once. The goods first: nothing on the phone says that later. */
 function takeNotice(): Notice | null {
@@ -177,12 +186,13 @@ function countsAsTry(error: unknown): boolean {
  * No signal, no session, an app to update, a server asking for patience: end the pass.
  * A photo that timed out says only that the line is slow, and a step is tiny, so the steps
  * still get their turn. A step that timed out says there is no line. A server error is
- * about this entry until a second one follows (`drain`).
+ * about this entry until a second one follows (`drain`). So is an answer that only a shift's
+ * Start or End waits for (`onShiftFailure`).
  */
 function endsThePass(entry: OutboxEntry, cause: unknown): boolean {
   if (!(cause instanceof ApiError)) return false;
-  if (cause.code === 'TIMEOUT') return outbox.isStep(entry);
-  return cause.status < 500;
+  if (cause.code === 'TIMEOUT') return outbox.isStep(entry) || outbox.isShiftStep(entry);
+  return cause.status < 500 && isRetryable(cause);
 }
 
 /**
@@ -283,6 +293,28 @@ async function sendStep(entry: PendingStep): Promise<void> {
   };
   await outbox.settleStep(entry.id, new Set(ids), new Set(result.failed.map((f) => f.id)), reason);
   if (reason) refusal ??= reason.message;
+}
+
+/**
+ * Send one Start or End. Every 2xx settles it, also when the tap no longer fitted: the server
+ * keeps the time of the tap and tells dispatch.
+ */
+async function sendShiftStep(entry: PendingShiftStep): Promise<void> {
+  const { data, outcome } = await endpoints.tapCustomerShift(entry.shiftId, entry.step, entry);
+  // The copy too: with no app open there is no screen to tell, and it is what the next start shows.
+  await putInCopy(data);
+  await events?.shift(data);
+  await outbox.remove(entry.id);
+
+  if (outcome === 'keptAsHistory') {
+    shiftNotice ??= {
+      title: `Check your ${entry.customer} shift`,
+      message:
+        `You pressed ${entry.step === 'start' ? 'Start' : 'End'} at ${formatSeconds(entry.occurredAt)}, ` +
+        'but the shift had been changed or had run out before that reached dispatch. Your time is ' +
+        'kept and dispatch was told. If the times of the shift are wrong, open it and report a problem.',
+    };
+  }
 }
 
 /** One line per order the server refused, named as on the driver's screens when the entry knows. */
@@ -396,7 +428,11 @@ async function alreadyStored(entry: OutboxEntry): Promise<boolean> {
 }
 
 /** Keep an entry the server will not take, with the reason, and let the queue go on. */
-async function refuse(entry: OutboxEntry, code: string, message: string): Promise<void> {
+async function refuse(
+  entry: Exclude<OutboxEntry, PendingShiftStep>,
+  code: string,
+  message: string,
+): Promise<void> {
   if (outbox.isStep(entry)) {
     // Only the orders that were sent: the ones held back have not been asked about yet.
     const sent = new Set(outbox.orderIdsOf(entry));
@@ -416,6 +452,30 @@ async function refuse(entry: OutboxEntry, code: string, message: string): Promis
 }
 
 /**
+ * A Start or End that did not get through. It is somebody's hours, and it holds back nothing but
+ * its own shift, so it is sent until there is an answer, however many tries that takes. A refusal
+ * is final: the entry goes, and the driver reads why.
+ *
+ * Two answers say nothing about the tap. 404 means a server that does not know these shifts (an
+ * older one was put back): one that does answers 403. SHIFT_BUSY asks to try again.
+ */
+async function onShiftFailure(entry: PendingShiftStep, error: unknown): Promise<void> {
+  const refused =
+    error instanceof ApiError &&
+    !isRetryable(error) &&
+    error.status !== 404 &&
+    error.code !== 'SHIFT_BUSY';
+  if (!refused) throw error;
+
+  await outbox.remove(entry.id);
+  await events?.shift(null);
+  shiftNotice ??= {
+    title: `${entry.customer} shift not ${entry.step === 'start' ? 'started' : 'ended'}`,
+    message: error.message,
+  };
+}
+
+/**
  * What a failed send means for the queue.
  *
  * Returns when the entry is settled: it is on the server already, or it was refused
@@ -424,6 +484,7 @@ async function refuse(entry: OutboxEntry, code: string, message: string): Promis
  * believes was never picked up.
  */
 async function onFailure(entry: OutboxEntry, error: unknown): Promise<void> {
+  if (outbox.isShiftStep(entry)) return onShiftFailure(entry, error);
   let cause = error;
 
   if (error instanceof ApiError && error.isConflict) {
@@ -470,6 +531,7 @@ const slow = new Set<string>();
  * not overtake the route's pickup just because the pickup is stuck on another order.
  *
  * A step carries no photo or signature, so the free part of it goes and the rest waits.
+ * A shift's Start or End is as light, and goes in the same passes.
  * A `slow` entry goes when nothing else can.
  */
 function nextToSend(
@@ -484,7 +546,10 @@ function nextToSend(
     if (outbox.isStep(entry)) {
       const free = entry.orders.filter((o) => !blocked.has(o.consignmentId));
       if (free.length > 0) return { ...entry, orders: free };
-    } else if (!stepsOnly && !ids.some((id) => blocked.has(id))) {
+    } else if (
+      (!stepsOnly || outbox.isShiftStep(entry)) &&
+      !ids.some((id) => blocked.has(id))
+    ) {
       if (!slow.has(entry.id)) return entry;
       late.set(entry.id, entry);
     }
@@ -499,6 +564,7 @@ function nextToSend(
 
 async function sendEntry(entry: OutboxEntry): Promise<void> {
   if (outbox.isStep(entry)) return sendStep(entry);
+  if (outbox.isShiftStep(entry)) return sendShiftStep(entry);
   if (outbox.isBatchPickup(entry)) return sendBatchPickup(entry);
 
   const { movedTo } = await send(entry);
@@ -529,7 +595,7 @@ async function drain(): Promise<void> {
       } catch (e) {
         await onFailure(entry, e);
       }
-      settled = true;
+      settled ||= !outbox.isShiftStep(entry);
       serverErrors = 0;
       slow.delete(entry.id);
     } catch (cause) {
@@ -600,6 +666,10 @@ export function flush(): Promise<void> {
       // Woken by a position with no app open, there is nobody to tell yet. It is said when there is.
       const notice = events && takeNotice();
       if (notice) events?.tell(notice);
+      if (events && shiftNotice) {
+        events.tell(shiftNotice);
+        shiftNotice = null;
+      }
       // Whatever happened, come back for anything still queued.
       await scheduleRetry();
     }

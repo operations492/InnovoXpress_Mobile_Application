@@ -1,6 +1,6 @@
 import { File as FsFile } from 'expo-file-system';
 import { Platform } from 'react-native';
-import { api } from './client';
+import { api, ApiError } from './client';
 import { env } from '@/lib/env';
 import { demoApi } from '@/features/demo/demoApi';
 import { DOCUMENT_SLUG } from './types';
@@ -13,10 +13,12 @@ import type {
   ChatMessagesPage,
   DriverHistoryPage,
   DriverRoute,
+  DriverShift,
   DriverTasksResponse,
   LocationPing,
   ManualStatus,
   Me,
+  MyCustomerShifts,
   OrderChat,
   OrderDocumentKind,
   PickupBatchResult,
@@ -24,6 +26,7 @@ import type {
   Proof,
   ScanMethod,
   ShiftResponse,
+  ShiftTapAnswer,
   StatusBulkResult,
   StopDocuments,
   TapFix,
@@ -473,6 +476,49 @@ export const setShift = (onShift: boolean): Promise<ShiftResponse> =>
   env.demo
     ? demoApi.setShift(onShift)
     : api.post<ShiftResponse>('/api/drivers/me/shift', { onShift });
+
+/* -------------------------------------------------------- customer shifts */
+
+const SHIFTS = '/api/customer-shifts/mine';
+
+/**
+ * My shifts at customers who pay by the hour. Null where there are none: in demo mode, and on a
+ * server from before customer shifts, which answers 404.
+ */
+export const getMyCustomerShifts = (): Promise<MyCustomerShifts | null> =>
+  env.demo
+    ? Promise.resolve(null)
+    : api.get<{ data: MyCustomerShifts }>(SHIFTS).then(
+        (r) => r.data,
+        (e: unknown) => {
+          if (e instanceof ApiError && e.status === 404) return null;
+          throw e;
+        },
+      );
+
+type ShiftAnswer = Promise<{ data: DriverShift }>;
+
+// The bodies are .strict() on the server, and only Accept goes without one.
+export const askForCustomerShift = (clientId: string, note: string): ShiftAnswer =>
+  api.post(SHIFTS, { clientId, ...(note ? { note } : {}) });
+export const acceptCustomerShift = (id: string): ShiftAnswer => api.post(`${SHIFTS}/${id}/accept`);
+export const declineCustomerShift = (id: string, reason: string): ShiftAnswer =>
+  api.post(`${SHIFTS}/${id}/decline`, reason ? { reason } : {});
+export const withdrawCustomerShift = (id: string): ShiftAnswer =>
+  api.post(`${SHIFTS}/${id}/withdraw`, {});
+export const reportCustomerShift = (id: string, text: string): ShiftAnswer =>
+  api.post(`${SHIFTS}/${id}/report`, { text });
+
+/** Start or End, with the moment it was tapped. Safe to send again. */
+export const tapCustomerShift = (
+  id: string,
+  step: 'start' | 'end',
+  tap: { occurredAt: string; fix?: TapFix },
+): Promise<ShiftTapAnswer> =>
+  api.post(`${SHIFTS}/${id}/${step}`, {
+    occurredAt: tap.occurredAt,
+    ...(tap.fix ? { fix: tap.fix } : {}),
+  });
 
 /**
  * A batch of GPS fixes, up to 200. Batched because a courier's phone loses

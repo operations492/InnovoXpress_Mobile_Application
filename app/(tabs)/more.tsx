@@ -21,12 +21,17 @@ import { ShiftStatus } from '@/components/ShiftStatus';
 import { messageFor } from '@/components/States';
 import { openDocumentUrl } from '@/components/StopPaperwork';
 import { Body, Display, SectionLabel, Small, Tiny } from '@/components/Text';
+import { useMyCustomerShifts } from '@/features/customerShift/queries';
 import * as buffer from '@/features/location/buffer';
 import * as tracking from '@/features/location/tracking';
 import * as podOutbox from '@/features/pod/outbox';
 import type { RefusedEntry } from '@/features/pod/outbox';
 import * as proofSync from '@/features/pod/sync';
-import { useNeedsAttention, useWaitingCount } from '@/features/pod/usePendingProof';
+import {
+  useNeedsAttention,
+  useQueuedShiftTaps,
+  useWaitingCount,
+} from '@/features/pod/usePendingProof';
 import { pickProfilePhoto, takeProfilePhoto } from '@/features/profile/photo';
 import { useMe, useRemoveAvatar, useSetAvatar } from '@/features/tasks/queries';
 import { STATUS_LABELS } from '@/features/tasks/statusFlow';
@@ -64,6 +69,11 @@ export default function MoreScreen() {
   const [flushingProofs, setFlushingProofs] = useState(false);
   /** What the server would not take, kept on the phone until the driver decides. */
   const refusedProofs = useNeedsAttention();
+  /** Starts and ends of customer shifts among them. */
+  const shiftTaps = useQueuedShiftTaps();
+  const customerShift = useMyCustomerShifts().data?.current;
+  /** Its customer, while one is running. It has nothing to do with `onShift`. */
+  const runningAt = customerShift?.status === 'RUNNING' ? customerShift.client.name : null;
 
   const refreshQueue = useCallback(async () => {
     setQueued(await buffer.size());
@@ -150,14 +160,26 @@ export default function MoreScreen() {
      * permanently discard a stop's evidence — and a driver who has been offline
      * all afternoon has no way to know that from "you will need your password".
      */
-    const shiftLine = onShift ? 'This ends your shift and stops sharing your position. ' : '';
+    const [tap] = shiftTaps;
+    const shiftLine = runningAt
+      ? `Your ${runningAt} shift does not end: it keeps running, and dispatch no longer sees your ` +
+        'live location. If you are done, end it first. '
+      : // Nor does it end one whose End is still here: if that is lost, dispatch sees it running on.
+        onShift && !tap
+        ? 'This ends your shift and stops sharing your position. '
+        : '';
 
     const unsent = pendingProofs + refusedProofs.length;
+    const unsentWhat = [
+      ...(unsent > shiftTaps.length ? ['arrivals, photos and signatures'] : []),
+      ...(tap ? [`the ${shiftTaps.map((t) => t.step).join(' and ')} of your ${tap.customer} shift`] : []),
+    ].join(', and ');
     const proofLine =
       unsent > 0
         ? `${unsent} update${unsent === 1 ? '' : 's'} on this phone ${unsent === 1 ? 'has' : 'have'} not ` +
-          'reached dispatch yet: arrivals, photos and signatures. Signing out now will try once ' +
-          'more and then delete them — get back into signal first if you can. '
+          `reached dispatch yet: ${unsentWhat}. Signing out now will try once ` +
+          'more and then delete them — get back into signal first if you can. ' +
+          (tap ? `If they are deleted, dispatch has the wrong hours for your ${tap.customer} shift. ` : '')
         : '';
 
     void showDialog({
@@ -174,7 +196,7 @@ export default function MoreScreen() {
         { label: 'Cancel', style: 'cancel' },
       ],
     });
-  }, [onShift, pendingProofs, refusedProofs.length, signOut]);
+  }, [onShift, pendingProofs, refusedProofs.length, runningAt, shiftTaps, signOut]);
 
   /**
    * Take one, choose one, or take the current one down.
@@ -309,7 +331,9 @@ export default function MoreScreen() {
               <Tiny style={styles.shiftSub}>
                 {onShift
                   ? isTracking
-                    ? 'Dispatch can see your location and send you work. Signing out ends your shift.'
+                    ? `Dispatch can see your location and send you work. Signing out ${
+                        runningAt ? `does not end your ${runningAt} shift` : 'ends your shift'
+                      }.`
                     : 'Your location is not being shared. Allow location for this app in Settings.'
                   : 'Your shift starts automatically once dispatch is reachable.'}
               </Tiny>

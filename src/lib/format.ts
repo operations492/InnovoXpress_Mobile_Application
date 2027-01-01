@@ -45,6 +45,14 @@ function buildFormatters(timeZone: string) {
       hour12: true,
       timeZone,
     }),
+    /** `9:02:13 AM`, for the start and end of a shift that is paid by the second. */
+    seconds: new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+      timeZone,
+    }),
     /*
      * The three parts of the calendar day in the display zone, one formatter
      * each. A single-field format is plain digits on every engine, where a
@@ -111,6 +119,22 @@ export function formatStamp(iso: string | null | undefined): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   return `${F.time.format(d)} ${F.day.format(d)}`;
+}
+
+/** `9:02:13 AM`, with the day behind it when that is not today: `10:02:13 PM Jul 07`. */
+export function formatSeconds(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const time = F.seconds.format(d);
+  return dayKey(iso) === todayKey() ? time : `${time} ${F.day.format(d)}`;
+}
+
+/** `8:08:05`. Never rounded; hours are not turned into days. */
+export function formatHms(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${Math.floor(s / 3600)}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
 }
 
 /** "10:11 PM Jul 07 → 11:30 PM Jul 07", collapsing to one side when the other is absent. */
